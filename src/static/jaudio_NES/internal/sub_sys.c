@@ -10,6 +10,7 @@
 #include "dolphin/os.h"
 
 #ifdef TARGET_PC
+#include "pc_hrtf.h"
 #define AUDIO_PORT_CMD_CAPACITY 2048
 #define AUDIO_PORT_CMD_MASK (AUDIO_PORT_CMD_CAPACITY - 1)
 #else
@@ -300,6 +301,13 @@ extern void Nap_Process1Command(AudioPort* port) {
     group* group;
     u16 mask;
     s32 i;
+#ifdef TARGET_PC
+    /* HRTF direction for (group, subtrack); only sent while HRTF is on */
+    if (port->command.opcode == AUDIOCMD_OP_SUB_PC_SET_HRTF) {
+        pc_hrtf_port_cmd(port->command.arg0, port->command.arg1, port->command.arg2, port->param.asU32);
+        return;
+    }
+#endif
     if ((port->command.opcode & AUDIOCMD_SYS_MASK) >= AUDIOCMD_SET_PERC_BANK) {
         Nap_AudioSysProcess(port);
     } else if (port->command.arg0 < AG.audio_params.num_groups) {

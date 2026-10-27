@@ -4,6 +4,9 @@
 #include "jaudio_NES/sample.h"
 #include "jaudio_NES/rate.h"
 #include "jaudio_NES/audiocommon.h"
+#ifdef TARGET_PC
+#include "pc_hrtf.h"
+#endif
 
 static u8 DMEM[0x1000] ATTRIBUTE_ALIGN(32);
 static u32 ADPCM_BOOKBUF_SIZE = 0;
@@ -656,6 +659,18 @@ extern s32 RspStart(u32* pTaskCmds, s32 allTasks) {
                 }
                 break;
             }
+
+#ifdef TARGET_PC
+            case A_CMD_PC_HRTF_TAP: // HRTF: copy a binaural voice's mono signal with its env gain ramp
+                pc_hrtf_rsp_tap((void*)cmdLo, DMEM_OFS(cmdHi & 0xFFFF), envParam2_0, envParam2_1, envParam1_2,
+                                envParam1_3);
+                break;
+
+            case A_CMD_PC_HRTF_MIX: // HRTF: add the update's binaural voices into the dry L/R
+                pc_hrtf_rsp_mix((void*)cmdLo, DMEM_OFS(cmdHi & 0xFFFF),
+                                DMEM_OFS((cmdHi & 0xFFFF) + A_PC_HRTF_RIGHT_OFS));
+                break;
+#endif
 
             case A_CMD_EXIT: // ??? (special to GC?)
                 return i + 1;

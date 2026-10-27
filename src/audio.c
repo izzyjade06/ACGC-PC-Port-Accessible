@@ -10,8 +10,50 @@
 #include "sys_math.h"
 #include "jaudio_NES/kappa.h"
 #include "jaudio_NES/staff.h"
+#ifdef TARGET_PC
+#include "m_play.h"
+#include "m_player_lib.h"
+#include "pc_hrtf.h"
+extern void pca_on_sys_se(u16 se_id); /* accessibility layer: UI sound effect tap */
+#endif
 
 int S_ongenpos_refuse_fg;
+
+#ifdef TARGET_PC
+/* Optional HRTF: the listener is the player (the mic when there is none),
+ * facing the camera direction. */
+static void sAdo_PcHrtfListener(GAME_PLAY* play, const xyz_t* camera_pos) {
+    PLAYER_ACTOR* player = get_player_actor_withoutCheck(play);
+    float mic[3];
+    float plr[3];
+
+    mic[0] = camera_pos->x;
+    mic[1] = camera_pos->y;
+    mic[2] = camera_pos->z;
+    if (player != NULL) {
+        plr[0] = player->actor_class.world.position.x;
+        plr[1] = player->actor_class.world.position.y;
+        plr[2] = player->actor_class.world.position.z;
+    }
+    pc_hrtf_game_listener(mic, player != NULL ? plr : NULL, play->camera.direction.y);
+}
+
+/* Listener plus the world position of the positional sound being started,
+ * matched by its angle in angle2pan. */
+static void sAdo_PcHrtfCapture(const xyz_t* camera_pos, const xyz_t* pos, u16 angle) {
+    GAME_PLAY* play = (GAME_PLAY*)gamePT;
+    float src[3];
+
+    if (!pc_hrtf_game_enabled() || play == NULL || camera_pos == NULL || pos == NULL) {
+        return;
+    }
+    sAdo_PcHrtfListener(play, camera_pos);
+    src[0] = pos->x;
+    src[1] = pos->y;
+    src[2] = pos->z;
+    pc_hrtf_game_arm(src, angle);
+}
+#endif
 
 static void sAdo_Calc_MicPosition_common(f32* fcalc, u16* scalc, const xyz_t* pos) {
     f32 diff;
@@ -32,6 +74,9 @@ static void sAdo_Calc_MicPosition_common(f32* fcalc, u16* scalc, const xyz_t* po
     if (scalc != NULL) {
         *scalc = val;
     }
+#ifdef TARGET_PC
+    sAdo_PcHrtfCapture(camera_pos, pos, (u16)val);
+#endif
 }
 
 extern void sAdo_Calc_MicPosition_forTrig(f32* fcalc, u16* scalc, const xyz_t* pos) {
@@ -43,6 +88,15 @@ extern void sAdo_Calc_MicPosition_forLevel(f32* fcalc, u16* scalc, const xyz_t* 
 }
 
 extern void sAdo_GameFrame() {
+#ifdef TARGET_PC
+    /* HRTF: directions sent by Na_GameFrame use this frame's listener, even
+     * when no positional sound was started this frame */
+    if (pc_hrtf_game_enabled() && gamePT != NULL && gamePT->exec == play_main) {
+        GAME_PLAY* play = (GAME_PLAY*)gamePT;
+        sAdo_PcHrtfListener(play, Camera2_getMicPos_p(play));
+    }
+    pc_hrtf_game_frame(); /* drop last frame's unconsumed positional context */
+#endif
     Na_GameFrame();
     /* pc_audio_process_frame() now runs on dedicated audio producer thread */
 }
@@ -56,6 +110,9 @@ extern void sAdo_BgmStop(u16 id) {
 }
 extern void sAdo_SysTrgStart(u16 id) {
     Na_SysTrgStart(id);
+#ifdef TARGET_PC
+    pca_on_sys_se(id);
+#endif
 }
 
 extern void sAdo_PlyWalkSe(u16 walk, const xyz_t* pos) {

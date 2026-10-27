@@ -6,6 +6,7 @@
 #include "jaudio_NES/audiowork.h"
 #ifdef TARGET_PC
 #include "pc_bswap.h"
+#include "pc_hrtf.h"
 #endif
 
 static s32 current_sub_track = 0;
@@ -735,6 +736,14 @@ extern void Na_FurnitureInst(u32 id, u8 inst, u8* melody, u16 angle, f32 dist) {
     Nap_SetS8(NA_MAKE_COMMAND(0x06, 0x02, sub_track, 0x00), 0);
     Nap_SetF32(NA_MAKE_COMMAND(0x01, 0x02, sub_track, 0x00), vol);
     Nap_SetS8(NA_MAKE_COMMAND(0x03, 0x02, sub_track, 0x00), pan);
+#ifdef TARGET_PC
+    {
+        /* HRTF: furniture instrument direction (subtrack 14/15 of group 2) */
+        PcHrtfSrc pcsrc;
+        pc_hrtf_game_take(&pcsrc);
+        pc_hrtf_game_send(0x02, sub_track, &pcsrc, 1.0f);
+    }
+#endif
 }
 
 extern void Na_MelodyVoice(s16 voice) {

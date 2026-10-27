@@ -56,7 +56,10 @@ void OSFillFPUContext(void* context) { (void)context; }
 u16 OSGetFontEncode(void) { return 0; }
 u32 OSGetProgressiveMode(void) { return 0; }
 void OSSetProgressiveMode(u32 on) { (void)on; }
-u32 OSGetSoundMode(void) { return 0; }
+/* Report stereo (OS_SOUND_MODE_STEREO). Mono (0) made sAdo_SetOutMode force
+ * SOUND_OUTPUT_MONO, which flattens every voice to 0.707/0.707 and loses all
+ * of the game's positional panning. */
+u32 OSGetSoundMode(void) { return 1; }
 void OSSetSoundMode(u32 mode) { (void)mode; }
 void OSProtectRange(u32 chan, void* addr, u32 nBytes, u32 control) {
     (void)chan; (void)addr; (void)nBytes; (void)control;

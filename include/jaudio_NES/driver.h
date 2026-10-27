@@ -28,6 +28,13 @@ extern Acmd* Nas_DolbySurround(Acmd* cmd, commonch* common, driverch* driver, s3
 extern Acmd* Nas_Synth_Envelope(Acmd* cmd, commonch* common, driverch* driver, s32 samples_per_update, u16 dmem, s32 haasEffectDelaySide, s32 flags);
 extern Acmd* Nas_Synth_Delay(Acmd* cmd, commonch* common, driverch* driver, s32 size, s32 flags, s32 haasEffectDelaySide);
 
+#ifdef TARGET_PC
+/* Acmd buffer guard (neosthread.c): voices are skipped once the task buffer
+ * reaches this point instead of overrunning it. NULL = no guard. */
+extern Acmd* pc_acmd_limit;
+#define PC_ACMD_FULL(cmd) (pc_acmd_limit != NULL && (cmd) >= pc_acmd_limit)
+#endif
+
 #ifdef __cplusplus
 }
 #endif

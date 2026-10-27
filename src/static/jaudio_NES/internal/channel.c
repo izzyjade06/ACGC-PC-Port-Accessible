@@ -856,6 +856,19 @@ extern void Nas_EntryTrack(channel* chan, note* n) {
     playback->bank_id = subtrack->bank_id;
     playback->stereo_headset_effects = subtrack->stereo_effects;
     common->reverb_idx = subtrack->reverb_idx & 3;
+#ifdef TARGET_PC
+    /* HRTF: remember the (group, subtrack) this voice plays for in the unused
+     * commonch byte (1 + group * 16 + subtrack, 0 = none). It survives the
+     * release tail and is copied into every per-update snapshot. */
+    {
+        group* grp = subtrack->group;
+
+        common->_18 = 0;
+        if (grp >= &AG.groups[0] && grp < &AG.groups[AUDIO_GROUP_MAX] && subtrack->subtrack_idx < AUDIO_SUBTRACK_NUM) {
+            common->_18 = (u8)(1 + (grp - &AG.groups[0]) * AUDIO_SUBTRACK_NUM + subtrack->subtrack_idx);
+        }
+    }
+#endif
 }
 
 static void __Nas_InterTrack(channel* chan, note* n) {

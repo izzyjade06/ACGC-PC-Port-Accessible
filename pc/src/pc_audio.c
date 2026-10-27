@@ -10,6 +10,7 @@
  */
 #include "pc_platform.h"
 #include "pc_settings.h"
+#include "pc_hrtf.h"
 #include "jaudio_NES/audiothread.h"
 
 #define PC_AUDIO_SAMPLE_RATE 32000
@@ -129,7 +130,7 @@ void AIInitDMA(u32 addr, u32 size) {
         n_samples = free & ~1u;
     }
 
-    int vol = g_pc_settings.master_volume;
+    int vol = g_pc_audio_muted ? 0 : g_pc_settings.master_volume;
     if (vol < 0)   vol = 0;
     if (vol > 100) vol = 100;
 
@@ -206,6 +207,8 @@ void pc_audio_shutdown(void) {
         SDL_WaitThread(audio_producer_thread, NULL);
         audio_producer_thread = NULL;
     }
+    /* Steam Audio objects are used by the producer thread: release after the join */
+    pc_hrtf_shutdown();
     if (audio_device != 0) {
         SDL_CloseAudioDevice(audio_device);
         audio_device = 0;

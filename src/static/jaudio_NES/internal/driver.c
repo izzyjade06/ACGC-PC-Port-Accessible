@@ -10,6 +10,9 @@
 #include "jaudio_NES/system.h"
 #include "dolphin/os/OSCache.h"
 #include "types.h"
+#ifdef TARGET_PC
+#include "pc_hrtf.h"
+#endif
 
 #define DMEM_TEMP 0x380
 #define DMEM_WET_TEMP 0x3A0
@@ -41,6 +44,10 @@ static u32 Env_Data_L3 = 0x90AAC4DE;
 static Acmd* __LoadAuxBuf(Acmd* cmd, u16 ofs, u16 startPos, s32 size, delay* del_p);
 static Acmd* __SaveAuxBuf(Acmd* cmd, u16 ofs, u16 startPos, s32 size, delay* del_p);
 static Acmd* Nas_SaveBufferAuto(Acmd* cmd, u16 ofs, u16 size, s32 startAddr);
+#ifdef TARGET_PC
+static Acmd* Nas_Synth_Envelope_PcHrtf(Acmd* cmd, commonch* common, driverch* driver, s32 samples_per_update,
+                                       u16 dmem, void* tap);
+#endif
 
 static void Nas_CpuFX(s32 chunkLen, s32 updateIdx, s32 reverbIdx) {
     delayparam* param_p;
@@ -615,6 +622,12 @@ extern Acmd* Nas_DriveRsp(s16* aiBuf, s32 aiBufLen, Acmd* cmd, s32 updateIndex) 
             if (sampleState->reverb_idx != reverbIndex) {
                 break;
             }
+#ifdef TARGET_PC
+            if (PC_ACMD_FULL(cmd)) {
+                i++;
+                continue;
+            }
+#endif
             cmd = Nas_SynthMain(noteIndices[i], sampleState, &AG.channels[noteIndices[i]].driver_ch,
                                            aiBuf, aiBufLen, cmd, updateIndex);
             i++;
@@ -638,11 +651,29 @@ extern Acmd* Nas_DriveRsp(s16* aiBuf, s32 aiBufLen, Acmd* cmd, s32 updateIndex) 
     }
 
     while (i < noteCount) {
+#ifdef TARGET_PC
+        if (PC_ACMD_FULL(cmd)) {
+            i++;
+            continue;
+        }
+#endif
         cmd = Nas_SynthMain(noteIndices[i], &AG.common_channel[sampleStateOffset + noteIndices[i]],
                                        &AG.channels[noteIndices[i]].driver_ch, aiBuf, aiBufLen, cmd,
                                        updateIndex);
         i++;
     }
+
+#ifdef TARGET_PC
+    /* HRTF: render this update's binaural voices (and virtual speakers) into the dry mix */
+    {
+        void* pcHrtfMix = pc_hrtf_mix_record(updateIndex, aiBufLen);
+        if (pcHrtfMix != NULL) {
+            cmd->words.w0 = _SHIFTL(A_CMD_PC_HRTF_MIX, 24, 8) | _SHIFTL(DMEM_LEFT_CH, 0, 16);
+            cmd->words.w1 = (u32)pcHrtfMix;
+            cmd++;
+        }
+    }
+#endif
 
     // size = aiBufLen * SAMPLE_SIZE;
     aInterleave2(cmd++, DMEM_TEMP, DMEM_LEFT_CH, DMEM_RIGHT_CH, size);
@@ -712,6 +743,10 @@ extern Acmd* Nas_SynthMain(s32 chan_id, commonch* common, driverch* driver, s16*
     u8* tmpSamplesToLoadAddr;
     s32 bookOffset = common->book_ofs;
     s32 finished = common->finished;
+#ifdef TARGET_PC
+    s32 pcHrtfInit = common->needs_init; /* cleared below; the HRTF effect resets on a new note */
+    void* pcHrtfTap;
+#endif
 
     something_unused_from_sm64 = 0;
     chan = &AG.channels[chan_id];
@@ -1226,17 +1261,29 @@ codec_continue_and_skip:
             }
         }
 
-        // Split the mono-signal into left and right channels:
-        // Both for dry signal (to go to the speakers now)
-        // and for wet signal (to go to a reverb buffer to be stored, and brought back later to produce an echo)
-        cmd = Nas_Synth_Envelope(cmd, common, driver, samples_per_update, DMEM_TEMP, haasEffectDelaySide, flags);
+#ifdef TARGET_PC
+        // HRTF: a positional voice hands its mono signal to the binaural renderer;
+        // its dry L/R go to a scratch sink (reverb send kept), no haas delay.
+        pcHrtfTap = pc_hrtf_tap_alloc(chan_id, common->_18, pcHrtfInit, update_idx, samples_per_update);
+        if (pcHrtfTap != NULL) {
+            cmd = Nas_Synth_Envelope_PcHrtf(cmd, common, driver, samples_per_update, DMEM_TEMP, pcHrtfTap);
+            driver->prev_haas_effect_left_delay_size = 0;
+            driver->prev_haas_effect_right_delay_size = 0;
+        } else
+#endif
+        {
+            // Split the mono-signal into left and right channels:
+            // Both for dry signal (to go to the speakers now)
+            // and for wet signal (to go to a reverb buffer to be stored, and brought back later to produce an echo)
+            cmd = Nas_Synth_Envelope(cmd, common, driver, samples_per_update, DMEM_TEMP, haasEffectDelaySide, flags);
 
-        // Apply the haas effect by delaying either the left or the right channel by a small amount
-        if (common->use_haas_effect) {
-            if (!(flags & A_INIT)) {
-                flags = A_CONTINUE;
+            // Apply the haas effect by delaying either the left or the right channel by a small amount
+            if (common->use_haas_effect) {
+                if (!(flags & A_INIT)) {
+                    flags = A_CONTINUE;
+                }
+                cmd = Nas_Synth_Delay(cmd, common, driver, size, flags, haasEffectDelaySide);
             }
-            cmd = Nas_Synth_Delay(cmd, common, driver, size, flags, haasEffectDelaySide);
         }
     }
 
@@ -1395,6 +1442,78 @@ extern Acmd* Nas_Synth_Envelope(Acmd* cmd, commonch* common, driverch* driver, s
 
     return cmd;
 }
+
+#ifdef TARGET_PC
+/* Nas_Synth_Envelope for a binaural (HRTF) voice: same gain ramps and reverb
+ * send as the non-haas path, plus a TAP command that gives pc_hrtf.c the mono
+ * signal with the voice's gain ramp. The dry L/R land in a scratch sink so the
+ * voice is only heard through the binaural renderer (MIX before INTERLEAVE).
+ * Both dry gains must stay as computed: the wet send is derived from them. */
+static Acmd* Nas_Synth_Envelope_PcHrtf(Acmd* cmd, commonch* common, driverch* driver, s32 samples_per_update,
+                                       u16 dmem, void* tap) {
+    s32 targetReverbVol = common->target_reverb_volume;
+    u32 curVolLeft = driver->current_volume_left & 0xFFFF;
+    u32 curVolRight = driver->current_volume_right & 0xFFFF;
+    u16 targetVolLeft = common->target_volume_left << 4;
+    u16 targetVolRight = common->target_volume_right << 4;
+    s32 curReverbVolAndFlags;
+    u16 curReverbVol;
+    s16 rampLeft;
+    s16 rampRight;
+    s16 rampReverb;
+
+    if (AG.sound_mode == SOUND_OUTPUT_DOLBY_SURROUND) {
+        u8 idx = common->surround_effect_idx;
+
+        if (idx != 0xFF) {
+            f32 defaultPanVolume = StereoLeft[idx];
+            targetVolLeft *= defaultPanVolume;
+            targetVolRight *= defaultPanVolume;
+        }
+    }
+
+    if (targetVolLeft != (u32)curVolLeft) {
+        rampLeft = (targetVolLeft - (s32)curVolLeft) / (samples_per_update >> 3);
+    } else {
+        rampLeft = 0;
+    }
+
+    if (targetVolRight != (u32)curVolRight) {
+        rampRight = (targetVolRight - (s32)curVolRight) / (samples_per_update >> 3);
+    } else {
+        rampRight = 0;
+    }
+
+    curReverbVolAndFlags = (s16)driver->cur_reverb_vol;
+    if (targetReverbVol != curReverbVolAndFlags) {
+        curReverbVol = curReverbVolAndFlags & 0x7F;
+        rampReverb = (((targetReverbVol & 0x7F) - (curReverbVol)) << 9) / (samples_per_update >> 3);
+        driver->cur_reverb_vol = targetReverbVol;
+    } else {
+        rampReverb = 0;
+    }
+
+    driver->current_volume_left = curVolLeft + (rampLeft * (samples_per_update >> 3));
+    driver->current_volume_right = curVolRight + (rampRight * (samples_per_update >> 3));
+
+    curReverbVol = (curReverbVolAndFlags << 1) & 0xFE;
+    aSetEnvParam(cmd++, (curReverbVol), rampReverb, rampLeft, rampRight);
+    cmd->words.w0 = _SHIFTL(A_CMD_SETENVPARAM2, 24, 8);
+    cmd->words.w1 = _SHIFTL(curVolLeft, 16, 16) | _SHIFTL(curVolRight, 0, 16);
+    cmd++;
+
+    /* reads the env params set above, before ENVMIXER ramps them */
+    cmd->words.w0 = _SHIFTL(A_CMD_PC_HRTF_TAP, 24, 8) | _SHIFTL(dmem, 0, 16);
+    cmd->words.w1 = (u32)tap;
+    cmd++;
+
+    aEnvMixer2(cmd++, dmem, samples_per_update, (curReverbVolAndFlags & 0x80) >> 7,
+              common->strong_reverb_right, common->strong_reverb_left,
+              common->strong_right, common->strong_left, PC_HRTF_ENV_SINK, Env_DataH);
+
+    return cmd;
+}
+#endif
 
 extern Acmd* Nas_Synth_Delay(Acmd* cmd, commonch* common, driverch* driver, s32 size, s32 flags, s32 haasEffectDelaySide) {
     u16 haasEffectDelaySize;

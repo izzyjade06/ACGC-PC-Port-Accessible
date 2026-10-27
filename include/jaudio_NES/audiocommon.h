@@ -68,6 +68,19 @@ extern "C" {
 #define A_CMD_LOADCACHE     24
 #define A_CMD_EXIT          25
 
+#ifdef TARGET_PC
+/* PC-only commands for the optional HRTF renderer (pc/src/pc_hrtf.c). They are
+ * only emitted while HRTF is active; rspsim ignores unknown opcodes otherwise. */
+#define A_CMD_PC_HRTF_TAP   0x40 /* w0: dmem of the mono voice; w1: tap record */
+#define A_CMD_PC_HRTF_MIX   0x41 /* w0: dmem of dry L (R follows at +A_PC_HRTF_RIGHT_OFS); w1: mix record */
+#define A_PC_HRTF_RIGHT_OFS 0x1A0 /* DMEM_RIGHT_CH - DMEM_LEFT_CH */
+/* ENVMIXER destinations for a binaural voice: dry L/R into scratch DMEM
+ * (0x540, 0x6E0), reverb send unchanged (0xC40, 0xDE0). */
+#define PC_HRTF_ENV_SINK    0x546EC4DE
+/* Port opcode: per-subtrack listener-relative direction (sub_sys.c). */
+#define AUDIOCMD_OP_SUB_PC_SET_HRTF 0x30
+#endif
+
 #define aUnkCmd3(pkt, a1, a2, a3)                                       \
 {                                                                       \
         Acmd *_a = (Acmd *)pkt;                                         \

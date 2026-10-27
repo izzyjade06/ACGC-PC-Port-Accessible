@@ -15,9 +15,21 @@
 #include "jaudio_NES/sample.h"
 
 #define NEOSTHREAD_IMAGE_LOADED_MSG (0x12345678)
+#ifdef TARGET_PC
+/* 24 busy voices can already need ~1500 commands per frame (the original 1600
+ * had no bounds check); the optional HRTF adds up to ~100 more. Keep ample room
+ * and stop rendering voices near the end (driver.c PC_ACMD_FULL). The guard
+ * covers one voice plus the fixed per-update work (reverbs, HRTF mix,
+ * interleave, save) of every remaining update of the frame. */
+#define NEOSTHREAD_ACMD_BUF_NUM 4096
+#define NEOSTHREAD_ACMD_GUARD 768
+#else
 #define NEOSTHREAD_ACMD_BUF_NUM 1600
+#endif
 
 #ifdef TARGET_PC
+#include "jaudio_NES/driver.h"
+#include "pc_hrtf.h"
 /*==========================================================================
  * PC: Synchronous NEOS — no thread, DVD loads complete synchronously.
  *==========================================================================*/
@@ -26,12 +38,16 @@ static BOOL neos_ready = FALSE;
 static Acmd pc_task_buf[2][NEOSTHREAD_ACMD_BUF_NUM];
 static u32 pc_tasks[2] = { 0, 0 };
 static u32 pc_neos_cur = 0;
+Acmd* pc_acmd_limit = nullptr;
 
 extern u32 Neos_Update(s16* dst) {
     if (!neos_ready) return FALSE;
 
     /* Synchronous: generate audio task commands and run rspsim immediately */
     u32 cur = pc_neos_cur;
+    /* HRTF on/off is latched per task; its tap records are double-buffered like pc_task_buf */
+    pc_hrtf_neos_begin((int)cur);
+    pc_acmd_limit = &pc_task_buf[cur][NEOSTHREAD_ACMD_BUF_NUM - NEOSTHREAD_ACMD_GUARD];
     pc_tasks[cur] = CreateAudioTask(pc_task_buf[cur], tmp_buf, JAC_FRAMESAMPLES, 0);
 
     u32 prev = (cur + 1) & 1;
