@@ -3,7 +3,7 @@
 # Run from MSYS2 MINGW32 shell
 #
 # Prerequisites:
-#   pacman -S mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-SDL2
+#   pacman -S mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-SDL2 mingw-w64-i686-ninja
 #
 # Usage:
 #   1. ./build_pc.sh
@@ -26,14 +26,22 @@ BIN_DIR="$BUILD_DIR/bin"
 mkdir -p "$BUILD_DIR"
 cd "$BUILD_DIR"
 
-if [ ! -f Makefile ]; then
-    echo "=== Configuring CMake ==="
-    cmake .. -G "MinGW Makefiles"
+# MSYS2 dropped mingw-w64-i686-make; use Ninja when mingw32-make is missing.
+if [ -f build.ninja ] || ! command -v mingw32-make > /dev/null 2>&1; then
+    if [ ! -f build.ninja ]; then
+        echo "=== Configuring CMake (Ninja) ==="
+        cmake .. -G Ninja
+    fi
+    echo "=== Building PC port ==="
+    ninja
+else
+    if [ ! -f Makefile ]; then
+        echo "=== Configuring CMake ==="
+        cmake .. -G "MinGW Makefiles"
+    fi
+    echo "=== Building PC port ==="
+    mingw32-make -j$(nproc)
 fi
-
-# --- Build ---
-echo "=== Building PC port ==="
-mingw32-make -j$(nproc)
 
 # --- Create runtime directories ---
 mkdir -p "$BIN_DIR/rom"

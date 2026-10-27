@@ -47,3 +47,11 @@ temp/
 include/PR/
 include/gcc/
 include/compiler/gcc/stdlib.h
+
+# Disc images
+*.iso
+*.ciso
+*.gcm
+
+# Steam Audio runtime (46 MB) - fetched by pc/tools/fetch_steamaudio.ps1
+pc/lib/steamaudio/phonon.dll
