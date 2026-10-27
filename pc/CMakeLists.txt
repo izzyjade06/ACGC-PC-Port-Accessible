@@ -377,6 +377,16 @@ add_compile_options($<$<COMPILE_LANGUAGE:C>:-Dnullptr=NULL>)
 # =============================================================================
 # Per-source warning settings
 # =============================================================================
+# Accessibility layer (screen reader speech, audio cues, navigation helpers)
+file(GLOB PC_ACCESS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/pc_access*.c")
+list(APPEND PC_SOURCES ${PC_ACCESS_SOURCES})
+# Optional Steam Audio HRTF: phonon.dll is loaded at runtime, only phonon.h is
+# needed to build (pc_hrtf.c compiles a stub when it is missing).
+list(APPEND PC_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/pc_hrtf.c)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/pc_hrtf.c
+    PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/lib/steamaudio"
+)
+
 # Decomp code: suppress all warnings (fires heavily on decompiled code)
 set(DECOMP_WARN_FLAGS "-w;-fpermissive")
 set_source_files_properties(${GAME_C_SOURCES} ${GAME_CXX_SOURCES}
@@ -461,6 +471,31 @@ if(WIN32)
             COMMENT "Copying SDL2.dll to bin/"
         )
     endif()
+endif()
+
+# Accessibility runtime DLLs, loaded with LoadLibrary at startup:
+#   prism.dll  - screen reader / TTS output (vendored, 32-bit build of ethindp/prism)
+#   phonon.dll - Steam Audio for the optional HRTF mode (fetch_steamaudio.ps1)
+if(WIN32)
+    set(PC_ACCESS_RUNTIME_FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/prism/prism.dll"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/prism/LICENSE-PRISM.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/prism/NOTICE-PRISM.txt"
+    )
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/lib/steamaudio/phonon.dll")
+        list(APPEND PC_ACCESS_RUNTIME_FILES
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/steamaudio/phonon.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/steamaudio/THIRDPARTY-STEAMAUDIO.md"
+        )
+    else()
+        message(STATUS "Steam Audio not found (optional HRTF mode); run pc/tools/fetch_steamaudio.ps1")
+    endif()
+    add_custom_command(TARGET ac_pc POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${PC_ACCESS_RUNTIME_FILES} "${CMAKE_BINARY_DIR}/bin/"
+        COMMENT "Copying accessibility runtime DLLs to bin/"
+    )
+    install(FILES ${PC_ACCESS_RUNTIME_FILES} DESTINATION bin)
 endif()
 
 # Static link MinGW runtime (no libgcc_s_dw2-1.dll, libstdc++-6.dll, libwinpthread-1.dll)
