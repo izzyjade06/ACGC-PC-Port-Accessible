@@ -8944,3 +8944,23 @@ extern void mTG_tag_ovl_construct(Submenu* submenu) {
 extern void mTG_tag_ovl_destruct(Submenu* submenu) {
     submenu->overlay->tag_ovl = NULL;
 }
+
+#ifdef TARGET_PC
+/* Accessibility layer (pc_access_menu.c): option labels of an action popup.
+ * Returns the number of option lines of an mTG_TYPE_* (0 if none). When out is
+ * not NULL and line is valid, *out receives the 16-byte space-padded label in
+ * the game charset. MONEY_SACK reflects the wallet-dependent table chosen when
+ * the popup opened. Read-only. */
+extern int mTG_pc_get_label(int type, int line, const u8** out) {
+    if (type <= mTG_TYPE_NONE || type >= mTG_TYPE_NUM || type >= (int)ARRAY_COUNT(mTG_label_table)) {
+        return 0;
+    }
+    if (mTG_label_table[type].words == NULL || mTG_label_table[type].lines <= 0) {
+        return 0;
+    }
+    if (out != NULL && line >= 0 && line < mTG_label_table[type].lines && mTG_label_table[type].words[line] != NULL) {
+        *out = mTG_label_table[type].words[line]->str;
+    }
+    return mTG_label_table[type].lines;
+}
+#endif

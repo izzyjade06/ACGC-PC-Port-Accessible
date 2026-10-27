@@ -36,6 +36,29 @@ static PauseMenuPage cur_page = PAGE_MAIN;
 static int main_sel = 0;    /* 0=Resume, 1=Settings, 2=Quit Game */
 static int confirm_sel = 0; /* 0=No (default), 1=Yes */
 
+static const char* const s_main_items[MAIN_ITEM_COUNT] = { "Resume", "Settings", "Quit Game" };
+static const char* const s_confirm_items[CONFIRM_ITEM_COUNT] = { "No", "Yes" };
+
+/* Accessibility getters (pc_access_pcmenu.c) */
+int pc_pause_menu_page(void) {
+    return g_pc_paused ? (int)cur_page : -1;
+}
+
+int pc_pause_menu_selection(void) {
+    return (cur_page == PAGE_CONFIRM_QUIT) ? confirm_sel : main_sel;
+}
+
+int pc_pause_menu_item_count(void) {
+    return (cur_page == PAGE_CONFIRM_QUIT) ? CONFIRM_ITEM_COUNT : MAIN_ITEM_COUNT;
+}
+
+const char* pc_pause_menu_item_label(int idx) {
+    if (cur_page == PAGE_CONFIRM_QUIT) {
+        return (idx >= 0 && idx < CONFIRM_ITEM_COUNT) ? s_confirm_items[idx] : "";
+    }
+    return (idx >= 0 && idx < MAIN_ITEM_COUNT) ? s_main_items[idx] : "";
+}
+
 void pc_pause_menu_toggle(void) {
     if (!g_pc_paused && (g_pc_title_main_menu_visible || g_pc_nes_active)) return;
 
@@ -208,7 +231,7 @@ int pc_pause_menu_handle_event(const SDL_Event* e) {
 /* Drawing */
 
 static void draw_main_page(struct game_s* game) {
-    static const char* items[MAIN_ITEM_COUNT] = { "Resume", "Settings", "Quit Game" };
+    const char* const* items = s_main_items;
 
     pc_menu_draw_centered(game, "- Paused -", 80.0f, 255, 255, 255, 255, 1.0f);
 
@@ -227,7 +250,7 @@ static void draw_confirm_page(struct game_s* game) {
     pc_menu_draw_centered(game, "- Quit Game -", 80.0f, 255, 255, 255, 255, 1.0f);
     pc_menu_draw_centered(game, "Are you sure you want to quit?",
                           115.0f, 230, 230, 230, 255, 1.0f);
-    pc_menu_draw_two_choice(game, "No", "Yes", confirm_sel, 150.0f);
+    pc_menu_draw_two_choice(game, s_confirm_items[0], s_confirm_items[1], confirm_sel, 150.0f);
 }
 
 void pc_pause_menu_draw(struct game_s* game) {

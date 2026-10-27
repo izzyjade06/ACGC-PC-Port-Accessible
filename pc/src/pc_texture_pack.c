@@ -814,7 +814,7 @@ static int preload_from_cache(int expected_count) {
 
         if (tpc_upload_entry(&eh, buf)) loaded++;
 
-        if (g_pc_window && (i % 500) == 0) {
+        if (g_pc_window && (i % 500) == 0 && !g_pc_settings.access_speech) {
             char title[128];
             snprintf(title, sizeof(title), "Animal Crossing - Loading textures... %d/%d (%d%%)",
                      i, entry_count, i * 100 / entry_count);
@@ -1014,7 +1014,7 @@ void pc_texture_pack_preload_all(void) {
             failed++;
         }
 
-        if (g_pc_window && (processed % 100) == 0) {
+        if (g_pc_window && (processed % 100) == 0 && !g_pc_settings.access_speech) {
             char title[128];
             snprintf(title, sizeof(title), "Animal Crossing - Building texture cache... %d/%d (%d%%)",
                      processed, total, processed * 100 / total);
@@ -1072,7 +1072,7 @@ void pc_texture_pack_preload_all(void) {
             failed++;
         }
 
-        if (g_pc_window && (processed % 100) == 0) {
+        if (g_pc_window && (processed % 100) == 0 && !g_pc_settings.access_speech) {
             char title[128];
             snprintf(title, sizeof(title), "Animal Crossing - Building texture cache... %d/%d (%d%%)",
                      processed, total, processed * 100 / total);

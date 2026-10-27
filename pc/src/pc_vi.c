@@ -1,6 +1,7 @@
 /* pc_vi.c - video interface → SDL window swap + frame pacing */
 #include "pc_platform.h"
 #include "pc_profiler.h"
+#include "pc_settings.h"
 
 #define VI_TVMODE_NTSC_INT    0
 #define VI_TVMODE_NTSC_DS     1
@@ -119,6 +120,7 @@ void VIWaitForRetrace(void) {
     {
         static Uint64 fps_start = 0;
         static int fps_count = 0;
+        static int fps_title_shown = 0;
         if (fps_start == 0) fps_start = SDL_GetPerformanceCounter();
         fps_count++;
         if (fps_count >= 60) {
@@ -126,8 +128,16 @@ void VIWaitForRetrace(void) {
             double secs = (double)(now - fps_start) / (double)perf_freq;
             double fps = (double)fps_count / secs;
             char title[64];
-            snprintf(title, sizeof(title), "Animal Crossing - %.1f FPS", fps);
-            SDL_SetWindowTitle(g_pc_window, title);
+            if (!g_pc_settings.access_speech) {
+                snprintf(title, sizeof(title), "Animal Crossing - %.1f FPS", fps);
+                SDL_SetWindowTitle(g_pc_window, title);
+                fps_title_shown = 1;
+            } else if (fps_title_shown) {
+                /* Screen readers announce every window title change, so keep
+                 * the title still while speech is on. */
+                SDL_SetWindowTitle(g_pc_window, g_pc_speedhack_enabled ? "Animal Crossing [5x]" : PC_WINDOW_TITLE);
+                fps_title_shown = 0;
+            }
             fps_start = now;
             fps_count = 0;
         }

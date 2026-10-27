@@ -1357,6 +1357,14 @@ extern int mFI_UtNumtoFGSet_common(mActor_name_t item, int ut_x, int ut_z, int u
         mFI_SetFGUpData();
     }
 
+#ifdef TARGET_PC
+    {
+        /* accessibility layer: refresh tile caches / object tracker (pc_access_world.c) */
+        extern void pca_on_fg_changed(int ux, int uz);
+        pca_on_fg_changed(ut_x, ut_z);
+    }
+#endif
+
     return TRUE;
 }
 

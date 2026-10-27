@@ -412,6 +412,14 @@ static void aAL_pc_game_start_wait(ANIMAL_LOGO_ACTOR* actor, GAME* game) {
             mTD_tdemo_button_ok_check()) {
           aAL_setupAction(actor, game, aAL_ACTION_FADE_OUT_START);
         }
+#ifdef TARGET_PC
+        else {
+          /* Accessibility: report the refused press (pc_access_scenes.c reads
+           * pc_unused[0] = refusal count, pc_unused[1] = 2 if the demo is ending). */
+          actor->pc_unused[0]++;
+          actor->pc_unused[1] = mTD_tdemo_button_ok_check() ? 1 : 2;
+        }
+#endif
         break;
       case 1: /* Options */
         actor->pc_options_open = 1;

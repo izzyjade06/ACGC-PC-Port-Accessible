@@ -1,0 +1,3911 @@
+/* pc_access_tracker.c - Object tracker, user markers, target beacon, radar.
+ *
+ * Builds a categorised list of the things in the current field (villagers,
+ * special characters, buildings and doors, items, trees, flowers, weeds,
+ * rocks, buried objects, signs, furniture, bugs, fish shadows, danger, points
+ * of interest, markers) about every 0.5 s. Ctrl+PgUp/PgDn change category,
+ * PgUp/PgDn change object, Home describes it, End auto-walks there, grave
+ * toggles distance / alphabetical sorting. Alt+1..0 are per-place markers.
+ *
+ * Sources: the FG item layer of the current field (named through the world
+ * module), structure / NPC / insect / fish actors, villager save data for
+ * residents who are not on screen, block kinds for landmarks, and the user's
+ * markers (access_marks.txt). The selection is kept by a stable key, never
+ * by pointer, so it survives rescans and actor respawns.
+ *
+ * After an End walk the tracker finishes the approach the game needs
+ * (gaps G10/G14/C9): it pushes the stick until item_in_front (20 units ahead)
+ * is the target, walks into building doors inside their facing windows,
+ * presses villagers' door recesses, and says "Press Space" where A is needed.
+ * Backspace (after nav, which only claims it while walking) stops that push.
+ * Door points come from the structure actor's own position when it is
+ * loaded (several shift it in their constructor). A push that stalls short
+ * of a door spot slides 45 degrees each way, turns in place when on the spot,
+ * and then reports against the game's own radius: "Press Space to enter" on
+ * the spot, "Almost at the door: step east, then ..." close by, and "Could
+ * not reach the door" only where neither A nor walking in can work.
+ *
+ * Characters move: while walking to one the tracker re-plans when it has
+ * moved more than a couple of tiles, and on arrival it checks the talk range
+ * (re-planning a few times, else "<name> moved, 2 west"). Residents who are
+ * not on screen are placed from the NPC schedule, not the lagging is_home
+ * flag: at home / asleep point at the door (whether it opens is decided live
+ * on arrival, as aHUS_odekake_check does), out points at where the game last
+ * placed them, and the walk switches to the villager once they appear.
+ *
+ * Museum exhibits (gaps G4) come from the game's static tables; the FG units
+ * they face are skipped so nothing is listed twice. While the intro's house
+ * choice runs, the four player houses are named by direction and state and
+ * use the MY_HOUSE actor's exact door point (scenes-flow 6.3); the nearest
+ * free one is preselected so Home and End work at once.
+ *
+ * F1 help (registered provider): while lining up after a walk, and F1 twice
+ * during the house choice (F1 once there is the scenes module's explanation).
+ */
+#include "pc_access_internal.h"
+#include "pc_settings.h"
+#include "pc_keybindings.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#include "game.h"
+#include "m_play.h"
+#include "m_actor.h"
+#include "m_common_data.h"
+#include "m_field_info.h"
+#include "m_name_table.h"
+#include "m_npc.h"
+#include "m_npc_schedule.h"
+#include "m_npc_walk.h"
+#include "m_event_map_npc.h"
+#include "m_island.h"
+#include "m_private.h"
+#include "m_home_h.h"
+#include "m_random_field_h.h"
+#include "m_scene.h"
+#include "m_scene_table.h"
+#include "m_shop.h"
+#include "m_room_type.h"
+#include "m_museum_display.h"
+#include "m_player.h"
+#include "m_demo.h"
+#include "m_event.h"
+#include "ac_npc.h"
+#include "ac_insect_h.h"
+#include "ac_gyoei.h"
+#include "ac_intro_demo.h"
+#include "ac_structure.h"
+
+/* ------------------------------------------------------------------------- */
+/* Tunables                                                                  */
+/* ------------------------------------------------------------------------- */
+
+#define TRK_MAX             3072
+#define TRK_FG_MAX          (TRK_MAX - 256)  /* keep room for actors, POIs, markers */
+#define TRK_NAME            64
+#define TRK_SCAN_MS         500
+#define TRK_FRESH_MS        150
+#define TRK_PATH_BUDGET_MS  6                /* per-scan time for walking distances */
+#define TRK_STRUCT_MAX      128
+#define TRK_WARP_MAX        32
+#define TRK_CACHE_SIZE      1024             /* power of two */
+#define TRK_ACTOR_GUARD     256              /* max actors walked per list */
+
+#define TRK_MARK_SLOTS      10
+#define TRK_MARK_MAX        512
+#define TRK_MARK_TOWN_LEN   32
+#define TRK_MARKS_FILE      "access_marks.txt"
+#define TRK_MARK_WALK_MS    450              /* wait for a possible third tap */
+
+#define TRK_RADAR_MS        2500
+#define TRK_RADAR_RANGE     8.0f
+#define TRK_RADAR_COUNT     6
+#define TRK_RADAR_GAP_MS    160
+
+#define TRK_TB_PERIOD_MS    1000
+#define TRK_TB_SELECT_MS    10000
+
+#define TRK_AP_DOOR_MS      1500             /* longest door push */
+#define TRK_AP_SHORT_MS     600              /* longest probe / turn push */
+#define TRK_AP_STALL_MS     250              /* no progress for this long: stop */
+#define TRK_AP_RETRIES      2                /* blocked short of a door spot: slide pushes before giving up */
+#define TRK_AP_SLIDE        0x2000           /* slide push: 45 degrees off the straight line */
+/* "On the spot": within rad + this. Stays inside every A check (post office
+ * and Able Sisters sqrt(360) = 18.97 on rad 18; houses and cottage 40 on 39;
+ * paintings 33 on 32; info signs 20 on 18), so "Press Space" is never said
+ * where A fails. */
+#define TRK_AP_SPOT_EXTRA   0.95f
+#define TRK_PI              3.14159265358979f
+
+#define TRK_FOLLOW_MS       900              /* least time between re-plans toward a moving character */
+#define TRK_FOLLOW_MAX      12               /* re-plans during one walk */
+#define TRK_FOLLOW_TRIES    3                /* re-plans after arriving out of talk range */
+#define TRK_TALK_DIST       55.0f            /* Actor_ct default talk_distance (m_actor.c:168) */
+#define TRK_TALK_YAW        0x2C00           /* weight_of_talk_position accepts 12530 (~0x30F2) */
+#define TRK_TURN_AHEAD      0x5800           /* stick this far off the facing turns without walking (nav) */
+#define TRK_STICK_FULL      72               /* full tilt */
+
+/* Insect program actions that mean "not visible" (ac_ins_dango.c, ac_ins_mino.c). */
+#define TRK_DANGO_HIDE      3                /* pill bug under a rock */
+#define TRK_MINO_HIDE       2                /* bagworm / spider inside a tree */
+
+/* aID_ACT_DECIDE_HOUSE (src/actor/ac_intro_demo.c:12-26): free roam, choosing a house. */
+#define TRK_INTRO_DECIDE_HOUSE 10
+
+/* Stable key kinds (top 4 bits of the key). */
+enum {
+    TRK_K_VILLAGER = 1,
+    TRK_K_SPECIAL,
+    TRK_K_BUILDING,
+    TRK_K_BUG,
+    TRK_K_FISH,
+    TRK_K_FG,
+    TRK_K_PROP,
+    TRK_K_POI,
+    TRK_K_DOOR,
+    TRK_K_DANGER,
+    TRK_K_MARK,
+};
+#define TRK_KEY(kind, v)     (((u32)(kind) << 28) | ((u32)(v) & 0x0FFFFFFFu))
+#define TRK_UNIT_KEY(ux, uz) ((((u32)(uz) & 0xFFFu) << 12) | ((u32)(ux) & 0xFFFu))
+
+/* Structure classes: where a structure id shows up in the tracker. */
+enum {
+    TRK_SC_SKIP = 0,   /* trains, waterfalls */
+    TRK_SC_BUILDING,   /* enterable buildings: "Buildings and doors" */
+    TRK_SC_POI,        /* landmarks and event stands */
+    TRK_SC_SIGN,       /* reserved-lot signs, dock sign */
+    TRK_SC_FACILITY,   /* dump, wishing well, boat: only through block-kind POIs */
+};
+
+/* Post-walk approach: what the game checks before A (or walking in) works. */
+enum {
+    TRK_AP_NONE = 0,
+    TRK_AP_PROBE,     /* push until item_in_front (20 units ahead) is the target unit */
+    TRK_AP_DOOR,      /* push toward a door point inside a facing window */
+    TRK_AP_BOX,       /* stand inside a box around a point, facing the window */
+};
+enum {
+    TRK_APF_NEED_A = 1,     /* the game wants A once in position: say so */
+    TRK_APF_READ = 2,       /* hint says "read" instead of "enter" */
+    TRK_APF_PROBE_UNIT = 4, /* door: in position when item_in_front is the door point's unit */
+    TRK_APF_DIAG_E = 8,     /* player house, door east of the house: also dz + dx < 40 (aMHS_check_player_sub) */
+    TRK_APF_DIAG_W = 16,    /* player house, door west of the house: also dz - dx < 40 */
+    TRK_APF_BUY = 32,       /* hint says "buy" (shop and Redd's goods) */
+    TRK_APF_CLAIM = 64,     /* hint says "claim it" (police lost and found) */
+    TRK_APF_RAFFLE = 128,   /* hint for raffle prizes: A starts the raffle talk, not a sale */
+    TRK_APF_NOOK = 256,     /* goods in Nook's store: he refuses to sell during the part-time job */
+    TRK_APF_HOUSE = 512,    /* villager house door: the hint comes from the live door state (ap.anm) */
+};
+
+typedef struct {
+    u8 mode;          /* TRK_AP_* */
+    u8 rad;           /* trigger radius / half box (world units) */
+    u16 flags;        /* TRK_APF_* */
+    u16 yaw;          /* facing window centre (0 = south, 0x8000 = north) */
+    u16 win;          /* facing half window, 0 = any facing */
+    s16 px, pz;       /* door / check point / probe target centre (world units) */
+    u8 anm;           /* TRK_APF_HOUSE: villager index + 1 */
+    u8 pad;
+} TrkApproach;
+
+/* TrkObj.oflags */
+enum {
+    TRK_OF_LIVE = 1,      /* position of a live NPC actor: it may walk away */
+    TRK_OF_OUT = 2,       /* resident out of sight: the position is a guess */
+    TRK_OF_NEAR_HOME = 4, /* TRK_OF_OUT in the home acre (schedule FIELD) */
+    TRK_OF_LOST = 8,      /* resident out, nobody knows where: the entry points at the house */
+};
+
+typedef struct {
+    u32 key;          /* stable identity */
+    s16 ux, uz;       /* where the object is (offsets, beacons) */
+    s16 gx, gz;       /* walk target unit */
+    s8 cat;           /* PCACategory (doors are folded into BUILDING) */
+    s8 adjacent;      /* pca_nav_walk_to adjacent flag */
+    s16 dist;         /* walking distance in tiles, -1 unreachable, -2 not computed */
+    s16 sortd;        /* sort distance in tenths of a tile */
+    u8 anm;           /* resident entries: villager index + 1 */
+    u8 oflags;        /* TRK_OF_* */
+    TrkApproach ap;
+    char name[TRK_NAME];
+} TrkObj;
+
+typedef struct {
+    u16 sid;          /* structure id (0x5xxx) */
+    s16 ax, az;       /* anchor unit */
+    s16 ux, uz;       /* door unit (offsets) */
+    s16 tx, tz;       /* walk target unit */
+    s8 adjacent;
+    TrkApproach ap;
+} TrkStruct;
+
+typedef struct {
+    u16 id;
+    s16 ux, uz;
+} TrkWarp;
+
+typedef struct {
+    u32 key;          /* 0 = empty */
+    s8 cat;
+    char name[TRK_NAME];
+} TrkCache;
+
+typedef struct {
+    const char* name;
+    s8 cls;
+    s8 sx, sz;        /* constructor shift: actor position minus the anchor unit centre */
+    s16 ox, oz;       /* door point relative to the actor position (the game's check offsets) */
+    u16 yaw, win;     /* facing window of the door check (win 0: no door check) */
+    u8 rad;           /* door trigger radius */
+    u8 need_a;        /* the door check also wants A */
+    u8 recess;        /* villager-style door: item_in_front == anchor from the recess */
+} TrkStructInfo;
+
+typedef struct {
+    char town[TRK_MARK_TOWN_LEN];
+    u16 land_id;
+    s16 player;
+    s16 scene;
+    u16 field;
+    s16 slot;
+    s16 ux, uz;
+} TrkMark;
+
+/* ------------------------------------------------------------------------- */
+/* State                                                                     */
+/* ------------------------------------------------------------------------- */
+
+static TrkObj s_obj[TRK_MAX];
+static u16 s_idx[TRK_MAX];
+static int s_nobj = 0;
+static int s_valid = 0;
+static int s_dirty = 1;
+static Uint32 s_last_scan = 0;
+static int s_sort_alpha = 0;
+
+static TrkStruct s_struct[TRK_STRUCT_MAX];
+static int s_nstruct = 0;
+static TrkWarp s_warp[TRK_WARP_MAX];
+static int s_nwarp = 0;
+
+static TrkCache s_cache[TRK_CACHE_SIZE];
+static int s_cache_count = 0;
+static int s_cache_verb = -1;     /* names depend on verbosity / spoilers */
+static int s_cache_spoil = -1;
+
+static int s_cat_rank[PCA_CAT_COUNT];
+static int s_cat_first[PCA_CAT_COUNT];
+static int s_cat_count[PCA_CAT_COUNT];
+static int s_log_count[PCA_CAT_COUNT];
+
+static int s_sel_cat = -1;
+static u32 s_sel_key[PCA_CAT_COUNT];
+static int s_sel_idx[PCA_CAT_COUNT];
+static char s_sel_name[PCA_CAT_COUNT][TRK_NAME];
+
+/* auto-walk started by the tracker or a marker */
+static int s_walking = 0;
+static u32 s_walk_key = 0;
+static Uint32 s_walk_start = 0;
+static int s_walk_gx = 0, s_walk_gz = 0, s_walk_adj = 0;
+static TrkApproach s_walk_ap;     /* approach to run when the walk arrives */
+static char s_walk_label[TRK_NAME];
+/* walking to a character (live actor or resident entry) */
+static int s_walk_follow = 0;     /* the target is a character: follow it if it shows up / moves */
+static int s_walk_live = 0;       /* the goal is the live actor's unit (not a door / last known spot) */
+static int s_walk_out = 0;        /* resident entry for someone out of sight */
+static int s_walk_tries = 0;      /* re-plans after arriving out of talk range */
+static int s_walk_replans = 0;    /* re-plans during the walk */
+static Uint32 s_walk_replan_at = 0;
+static char s_walk_who[TRK_NAME]; /* plain character name for the follow labels */
+
+/* post-walk approach in progress */
+static struct {
+    int active;
+    int owned;                    /* the stick override is ours */
+    TrkApproach ap;
+    Uint32 start, progress;
+    float best_d;
+    int best_yaw;
+    int turn_here;                /* stuck inside the game's limit but not ours: turn in place there */
+    int retry;                    /* slide pushes tried after stalling short of the spot */
+    int slide;                    /* yaw added to the push toward the spot (0 = straight) */
+    float slide_d;                /* distance to the point when the slide began */
+    int face;                     /* on the spot but facing away: turning in place, then the verdict */
+} s_ap;
+
+/* target beacon */
+static u32 s_tb_key = 0;
+static int s_tb_cat = 0;
+static Uint32 s_tb_until = 0;
+static Uint32 s_tb_next = 0;
+
+/* radar */
+static struct {
+    s8 cat;
+    s16 ux, uz;
+    Uint32 at;
+} s_ping[TRK_RADAR_COUNT];
+static int s_nping = 0;
+static Uint32 s_radar_next = 0;
+
+/* markers */
+static TrkMark s_marks[TRK_MARK_MAX];
+static int s_nmarks = 0;
+static int s_mark_pending = -1;
+static Uint32 s_mark_pending_at = 0;
+static struct {
+    int valid;
+    char town[TRK_MARK_TOWN_LEN];
+    u16 land_id;
+    int player;
+    int scene;
+    u16 field;
+} s_place;
+
+/* Fixed category order (Stardew Access style logical order). */
+static const s8 s_cat_order[] = {
+    PCA_CAT_VILLAGER, PCA_CAT_SPECIAL_NPC, PCA_CAT_BUILDING, PCA_CAT_ITEM,   PCA_CAT_TREE,
+    PCA_CAT_FLOWER,   PCA_CAT_WEED,        PCA_CAT_ROCK,     PCA_CAT_BURIED, PCA_CAT_SIGN,
+    PCA_CAT_FURNITURE, PCA_CAT_BUG,        PCA_CAT_FISH,     PCA_CAT_DANGER, PCA_CAT_POI,
+    PCA_CAT_MARK,
+};
+#define TRK_NUM_ORDER ((int)(sizeof(s_cat_order) / sizeof(s_cat_order[0])))
+
+static const char* const s_cat_fallback[PCA_CAT_COUNT] = {
+    "Nothing", "Villagers", "Special characters", "Buildings and doors", "Doors", "Items", "Trees",
+    "Flowers", "Weeds", "Rocks", "Buried objects", "Signs", "Furniture", "Bugs", "Fish", "Water",
+    "Terrain", "Danger", "Points of interest", "Markers",
+};
+
+/* Beacon pitch / timbre per category: characters low and soft, objects higher. */
+static const struct {
+    float freq;
+    int wave;
+} s_cat_tone[PCA_CAT_COUNT] = {
+    [PCA_CAT_NONE] = { 500.0f, PC_ACCESS_WAVE_SINE },
+    [PCA_CAT_VILLAGER] = { 440.0f, PC_ACCESS_WAVE_SINE },
+    [PCA_CAT_SPECIAL_NPC] = { 523.0f, PC_ACCESS_WAVE_SINE },
+    [PCA_CAT_BUILDING] = { 330.0f, PC_ACCESS_WAVE_SQUARE },
+    [PCA_CAT_DOOR] = { 330.0f, PC_ACCESS_WAVE_SQUARE },
+    [PCA_CAT_ITEM] = { 880.0f, PC_ACCESS_WAVE_TRIANGLE },
+    [PCA_CAT_TREE] = { 262.0f, PC_ACCESS_WAVE_TRIANGLE },
+    [PCA_CAT_FLOWER] = { 1047.0f, PC_ACCESS_WAVE_SINE },
+    [PCA_CAT_WEED] = { 698.0f, PC_ACCESS_WAVE_SAW },
+    [PCA_CAT_ROCK] = { 196.0f, PC_ACCESS_WAVE_SQUARE },
+    [PCA_CAT_BURIED] = { 622.0f, PC_ACCESS_WAVE_SAW },
+    [PCA_CAT_SIGN] = { 587.0f, PC_ACCESS_WAVE_SQUARE },
+    [PCA_CAT_FURNITURE] = { 494.0f, PC_ACCESS_WAVE_TRIANGLE },
+    [PCA_CAT_BUG] = { 1175.0f, PC_ACCESS_WAVE_TRIANGLE },
+    [PCA_CAT_FISH] = { 294.0f, PC_ACCESS_WAVE_SINE },
+    [PCA_CAT_WATER] = { 250.0f, PC_ACCESS_WAVE_SINE },
+    [PCA_CAT_TERRAIN] = { 250.0f, PC_ACCESS_WAVE_TRIANGLE },
+    [PCA_CAT_DANGER] = { 220.0f, PC_ACCESS_WAVE_SAW },
+    [PCA_CAT_POI] = { 392.0f, PC_ACCESS_WAVE_SQUARE },
+    [PCA_CAT_MARK] = { 784.0f, PC_ACCESS_WAVE_SINE },
+};
+
+static void scan(const PCAFrame* f);
+static int tracker_usable(const PCAFrame* f);
+static int museum_exhibit_unit(int scene, int ux, int uz);
+static TrkObj* set_sel(int cat, int idx);
+
+/* ------------------------------------------------------------------------- */
+/* Small helpers                                                             */
+/* ------------------------------------------------------------------------- */
+
+static int w2u(float w) {
+    return (int)floorf(w / 40.0f);
+}
+
+static int cat_valid(int cat) {
+    return cat > PCA_CAT_NONE && cat < PCA_CAT_COUNT;
+}
+
+static const char* cat_name(int cat) {
+    const char* n;
+    if (!cat_valid(cat)) {
+        return "Objects";
+    }
+    n = pca_category_name(cat);
+    return (n && n[0]) ? n : s_cat_fallback[cat];
+}
+
+static void capitalize(char* s) {
+    if (s && s[0] >= 'a' && s[0] <= 'z') {
+        s[0] = (char)(s[0] - 'a' + 'A');
+    }
+}
+
+/* Keyboard key bound to a game button ("Space", "Left Shift"). */
+static const char* bind_name(PCInputCode code) {
+    const char* n = pc_input_code_name(code);
+
+    if (n == NULL || n[0] == '\0') {
+        return "unbound";
+    }
+    if (strcmp(n, "Return") == 0) {
+        return "Enter";
+    }
+    return n;
+}
+
+/* The island's two acres (m_island.h), part of the town field. */
+static int unit_on_island(int ux, int uz) {
+    int bx = ux >> 4;
+
+    return ux >= 0 && uz >= 0 && (uz >> 4) == mISL_BLOCK_Z && (bx == mISL_BLOCK_X0 || bx == mISL_BLOCK_X1);
+}
+
+/* Replaces characters that would break the marks file. */
+static void sanitize_field(char* s) {
+    for (; *s; s++) {
+        if (*s == '|' || *s == '\n' || *s == '\r') {
+            *s = '_';
+        }
+    }
+}
+
+static TrkObj* find_obj_key(u32 key) {
+    for (int i = 0; i < s_nobj; i++) {
+        if (s_obj[i].key == key) {
+            return &s_obj[i];
+        }
+    }
+    return NULL;
+}
+
+/* Object by key inside a category range (valid after a finished scan). */
+static TrkObj* find_obj_cat_key(int cat, u32 key) {
+    if (!cat_valid(cat) || key == 0) {
+        return NULL;
+    }
+    for (int i = 0; i < s_cat_count[cat]; i++) {
+        TrkObj* o = &s_obj[s_cat_first[cat] + i];
+        if (o->key == key) {
+            return o;
+        }
+    }
+    return NULL;
+}
+
+/* Appends an object; drops it silently when full, unnamed or untracked. */
+static TrkObj* add_obj(u32 key, int cat, int ux, int uz, int gx, int gz, int adjacent, const char* name) {
+    TrkObj* o;
+
+    if (s_nobj >= TRK_MAX || !name || !name[0] || !cat_valid(cat) || s_cat_rank[cat] < 0) {
+        return NULL;
+    }
+    o = &s_obj[s_nobj++];
+    o->key = key;
+    o->cat = (s8)cat;
+    o->ux = (s16)ux;
+    o->uz = (s16)uz;
+    o->gx = (s16)gx;
+    o->gz = (s16)gz;
+    o->adjacent = (s8)(adjacent ? 1 : 0);
+    o->dist = -2;
+    o->sortd = 0;
+    o->anm = 0;
+    o->oflags = 0;
+    memset(&o->ap, 0, sizeof(o->ap));
+    snprintf(o->name, sizeof(o->name), "%s", name);
+    capitalize(o->name);
+    if (g_pca.scene == SCENE_FG && !g_pca.indoors && g_pca.player != NULL) {
+        /* the island is in the same field but only the boat goes there */
+        int there = unit_on_island(ux, uz), here = unit_on_island(g_pca.ux, g_pca.uz);
+        if (there != here) {
+            size_t n = strlen(o->name);
+            snprintf(o->name + n, sizeof(o->name) - n, "%s", there ? ", on the island" : ", in town");
+        }
+    }
+    return o;
+}
+
+/* "3 north, 2 east" from the nav module, with a local fallback. */
+static void offset_text(int dx, int dz, char* out, int size) {
+    int n;
+
+    out[0] = '\0';
+    pca_describe_offset(dx, dz, out, size);
+    if (out[0]) {
+        return;
+    }
+    if (dx == 0 && dz == 0) {
+        snprintf(out, size, "here");
+        return;
+    }
+    n = 0;
+    if (dz != 0) {
+        n = snprintf(out, size, "%d %s", dz < 0 ? -dz : dz, dz < 0 ? "north" : "south");
+    }
+    if (dx != 0 && n >= 0 && n < size) {
+        snprintf(out + n, size - n, "%s%d %s", n ? ", " : "", dx < 0 ? -dx : dx, dx < 0 ? "west" : "east");
+    }
+}
+
+static void obj_offset_text(const PCAFrame* f, const TrkObj* o, char* out, int size) {
+    offset_text(o->ux - f->ux, o->uz - f->uz, out, size);
+}
+
+/* Walking distance to stand at (or next to) the object; -1 unreachable. */
+static int obj_path_dist(const TrkObj* o) {
+    static const int dx4[4] = { 0, 1, 0, -1 };
+    static const int dz4[4] = { 1, 0, -1, 0 };
+    int best = pca_nav_path_distance(o->gx, o->gz);
+
+    if (o->adjacent) {
+        for (int k = 0; k < 4; k++) {
+            int d = pca_nav_path_distance(o->gx + dx4[k], o->gz + dz4[k]);
+            if (d >= 0 && (best < 0 || d < best)) {
+                best = d;
+            }
+        }
+    }
+    return best;
+}
+
+static void steps_text(const TrkObj* o, int dist, char* out, int size) {
+    if (dist == -1) {
+        snprintf(out, size, "not reachable");
+    } else if (dist < 0) {
+        out[0] = '\0';
+    } else if (dist == 0) {
+        snprintf(out, size, o->adjacent ? "next to you" : "you are there");
+    } else if (dist == 1) {
+        snprintf(out, size, "1 step");
+    } else {
+        snprintf(out, size, "%d steps", dist);
+    }
+}
+
+/* Straight-line distance from the player to a unit centre, in tenths of a tile. */
+static int euclid_tenths(const PCAFrame* f, int ux, int uz) {
+    float dx = (ux * 40.0f + 20.0f - f->px) / 40.0f;
+    float dz = (uz * 40.0f + 20.0f - f->pz) / 40.0f;
+    float d = sqrtf(dx * dx + dz * dz) * 10.0f;
+    return d > 32000.0f ? 32000 : (int)(d + 0.5f);
+}
+
+/* Approach that faces a unit until item_in_front is that unit. */
+static void ap_set_probe(TrkApproach* ap, int ux, int uz) {
+    memset(ap, 0, sizeof(*ap));
+    ap->mode = TRK_AP_PROBE;
+    ap->px = (s16)(ux * 40 + 20);
+    ap->pz = (s16)(uz * 40 + 20);
+}
+
+/* Approach for a door point (world units) with a facing window. */
+static void ap_set_door(TrkApproach* ap, float px, float pz, u16 yaw, u16 win, int rad, int flags) {
+    memset(ap, 0, sizeof(*ap));
+    ap->mode = TRK_AP_DOOR;
+    ap->flags = (u16)flags;
+    ap->rad = (u8)rad;
+    ap->yaw = yaw;
+    ap->win = win;
+    ap->px = (s16)px;
+    ap->pz = (s16)pz;
+}
+
+/* Villager house: stand in the door recess (anchor + 1 south), pressed
+ * north until item_in_front is the anchor (the DUMMY id), then A (G10).
+ * idx = the villager living there (-1 unknown): the hint then says whether
+ * the door opens. */
+static void ap_set_npc_house(TrkApproach* ap, int ax, int az, int idx) {
+    ap_set_door(ap, ax * 40.0f + 20.0f, az * 40.0f + 20.0f, 0x8000, 0x1800, 40,
+                TRK_APF_NEED_A | TRK_APF_PROBE_UNIT | (idx >= 0 ? TRK_APF_HOUSE : 0));
+    ap->anm = (u8)(idx >= 0 ? idx + 1 : 0);
+}
+
+static void ping_unit(const PCAFrame* f, int cat, int ux, int uz) {
+    float dx = (ux * 40.0f + 20.0f - f->px) / 40.0f;
+    float dz = (uz * 40.0f + 20.0f - f->pz) / 40.0f;
+
+    if (!cat_valid(cat)) {
+        cat = PCA_CAT_NONE;
+    }
+    pc_access_beacon(dx, dz, s_cat_tone[cat].freq, s_cat_tone[cat].wave);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Name cache for FG item ids (names that depend only on the id)             */
+/* ------------------------------------------------------------------------- */
+
+static void cache_clear(void) {
+    memset(s_cache, 0, sizeof(s_cache));
+    s_cache_count = 0;
+}
+
+/* World names change with verbosity (signboard patterns) and spoilers
+ * (buried items, money rocks): drop cached names when those change. */
+static void cache_check_settings(void) {
+    int v = pca_verbosity();
+    int s = g_pc_settings.access_spoilers ? 1 : 0;
+
+    if (v != s_cache_verb || s != s_cache_spoil) {
+        cache_clear();
+        s_cache_verb = v;
+        s_cache_spoil = s;
+    }
+}
+
+static TrkCache* cache_slot(u32 key, int insert) {
+    u32 h = (key * 2654435761u) >> 22; /* top 10 bits */
+
+    for (int i = 0; i < TRK_CACHE_SIZE; i++) {
+        TrkCache* c = &s_cache[(h + (u32)i) & (TRK_CACHE_SIZE - 1)];
+        if (c->key == key) {
+            return c;
+        }
+        if (c->key == 0) {
+            if (insert && s_cache_count < TRK_CACHE_SIZE * 3 / 4) {
+                c->key = key;
+                s_cache_count++;
+                return c;
+            }
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+/* Cache key spaces: 0x80000000 FG item names, 0x40000000 NPC names by id,
+ * 0x20000000 NPC names by actor (profile + npc_id). Cleared on scene change. */
+static void npc_name_id_cached(u16 id, char* out, int size) {
+    u32 key = 0x40000000u | id;
+    TrkCache* c = cache_slot(key, 0);
+
+    if (c) {
+        snprintf(out, size, "%.*s", size - 1, c->name); /* callers' buffers may be shorter than TRK_NAME */
+        return;
+    }
+    out[0] = '\0';
+    pca_text_npc_name_id(out, size, id);
+    if (out[0] && (c = cache_slot(key, 1)) != NULL) {
+        c->cat = PCA_CAT_VILLAGER;
+        snprintf(c->name, sizeof(c->name), "%s", out);
+    }
+}
+
+static void npc_name_actor_cached(ACTOR* a, char* out, int size) {
+    u32 key = 0x20000000u | (((u32)(u16)a->id & 0xFFFu) << 16) | a->npc_id;
+    TrkCache* c = cache_slot(key, 0);
+
+    if (c) {
+        snprintf(out, size, "%s", c->name);
+        return;
+    }
+    out[0] = '\0';
+    pca_text_npc_name(out, size, (struct actor_s*)a);
+    if (out[0] && (c = cache_slot(key, 1)) != NULL) {
+        c->cat = PCA_CAT_SPECIAL_NPC;
+        snprintf(c->name, sizeof(c->name), "%s", out);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* FG classification fallback (used when the world module can't say)        */
+/* ------------------------------------------------------------------------- */
+
+/* IS_ITEM_TREE_STUMP without the macro's precedence warnings. */
+static int is_stump(u16 it) {
+    return (it >= TREE_STUMP001 && it <= TREE_STUMP004) || (it >= TREE_PALM_STUMP001 && it <= TREE_PALM_STUMP004) ||
+           (it >= CEDAR_TREE_STUMP001 && it <= CEDAR_TREE_STUMP004) ||
+           (it >= GOLD_TREE_STUMP001 && it <= GOLD_TREE_STUMP004);
+}
+
+static int fg_fallback_cat(u16 it, int indoors) {
+    switch (ITEM_NAME_GET_TYPE(it)) {
+        case NAME_TYPE_ITEM0:
+            if (IS_ITEM_GRASS(it)) return PCA_CAT_WEED;
+            if (IS_ITEM_FLOWER(it) || it == FLOWER_SEED) return PCA_CAT_FLOWER;
+            if (IS_ITEM_TREE(it) || IS_ITEM_GROWN_TREE(it) || is_stump(it)) return PCA_CAT_TREE;
+            if (IS_ITEM_ROCK(it)) return PCA_CAT_ROCK;
+            if (ITEM_IS_SIGNBOARD(it) || it == MESSAGE_BOARD0 || it == MESSAGE_BOARD1 ||
+                (it >= MAP_BOARD0 && it <= MUSIC_BOARD1)) {
+                return PCA_CAT_SIGN;
+            }
+            if (ITEM_IS_BURIED_PITFALL_HOLE(it) || ITEM_IS_BURIED_PITFALL_HOLE_RSV(it)) {
+                /* drawn as an ordinary crack (gaps C3): a pitfall only with spoilers */
+                return g_pc_settings.access_spoilers ? PCA_CAT_DANGER : PCA_CAT_BURIED;
+            }
+            if (it == SHINE_SPOT) return PCA_CAT_BURIED;
+            if (it == HONEYCOMB) return PCA_CAT_ITEM;
+            return PCA_CAT_NONE;
+        case NAME_TYPE_FTR0:
+        case NAME_TYPE_FTR1:
+            return indoors ? PCA_CAT_FURNITURE : PCA_CAT_ITEM;
+        case NAME_TYPE_ITEM1:
+            return PCA_CAT_ITEM;
+        case NAME_TYPE_PROPS:
+            if (it <= ACTOR_PROP_HANIWA3 || (it >= SNOWMAN0 && it <= SNOWMAN8) ||
+                it == ACTOR_PROP_VILLAGER_SIGNBOARD) {
+                return PCA_CAT_SIGN;
+            }
+            return PCA_CAT_NONE;
+        case NAME_TYPE_PAD15:
+            if (ITEM_IS_DUMMY_MAILBOX(it) || (it >= DUMMY_HANIWA0 && it <= DUMMY_HANIWA3) || it == DUMMY_RESERVE ||
+                it == DUMMY_NAMEPLATE) {
+                return PCA_CAT_SIGN;
+            }
+            return PCA_CAT_NONE;
+        default:
+            return PCA_CAT_NONE;
+    }
+}
+
+static void fallback_name(u16 it, int buried, int cat, char* out, int size) {
+    int type = ITEM_NAME_GET_TYPE(it);
+    const char* n = NULL;
+
+    out[0] = '\0';
+    if (buried) {
+        snprintf(out, size, "Buried object");
+        return;
+    }
+    if (type == NAME_TYPE_ITEM1 || type == NAME_TYPE_FTR0 || type == NAME_TYPE_FTR1 || it == HONEYCOMB) {
+        pca_text_item_name(out, size, it);
+        if (out[0]) {
+            return;
+        }
+    }
+    if (is_stump(it)) n = "Stump";
+    else if (IS_ITEM_STONE_TC(it) && g_pc_settings.access_spoilers) n = "Money rock";
+    else if (ITEM_IS_DUMMY_MAILBOX(it) || (it >= ACTOR_PROP_MAILBOX0 && it < ACTOR_PROP_HANIWA0)) n = "Mailbox";
+    else if ((it >= ACTOR_PROP_HANIWA0 && it <= ACTOR_PROP_HANIWA3) || (it >= DUMMY_HANIWA0 && it <= DUMMY_HANIWA3))
+        n = "Gyroid";
+    else if (it >= SNOWMAN0 && it <= SNOWMAN8) n = "Snowman";
+    else if (it == ACTOR_PROP_VILLAGER_SIGNBOARD || it == DUMMY_NAMEPLATE) n = "Nameplate";
+    else if (it == DUMMY_RESERVE) n = "Reserved lot sign";
+    else if (it == MESSAGE_BOARD0 || it == MESSAGE_BOARD1) n = "Bulletin board";
+    else if (it == MAP_BOARD0 || it == MAP_BOARD1) n = "Town map";
+    else if (it == MUSIC_BOARD0 || it == MUSIC_BOARD1) n = "Town tune board";
+    else if (ITEM_IS_SIGNBOARD(it)) n = "Sign";
+    else if (it == SHINE_SPOT) n = "Glowing spot";
+    else {
+        switch (cat) {
+            case PCA_CAT_TREE: n = "Tree"; break;
+            case PCA_CAT_FLOWER: n = "Flower"; break;
+            case PCA_CAT_WEED: n = "Weeds"; break;
+            case PCA_CAT_ROCK: n = "Rock"; break;
+            case PCA_CAT_BURIED: n = "Buried object"; break;
+            case PCA_CAT_DANGER: n = "Pitfall"; break;
+            case PCA_CAT_FURNITURE: n = "Furniture"; break;
+            case PCA_CAT_ITEM: n = "Item"; break;
+            case PCA_CAT_SIGN: n = "Sign"; break;
+            default: n = ""; break;
+        }
+    }
+    snprintf(out, size, "%s", n);
+}
+
+/* Names an FG unit through the world module. Outdoors, names that only
+ * depend on the item id are cached; indoors nothing is (furniture names
+ * carry what stands on them, shop goods come from the shop's own tables).
+ * `blank` = the unit holds EMPTY_NO / RSV_NO (rooms: furniture and goods are
+ * named through the room clips). Returns the PCACategory, NONE to skip. */
+static int describe_fg(const PCAFrame* f, int ux, int uz, u16 it, int buried, int blank, char* out, int size) {
+    int type = ITEM_NAME_GET_TYPE(it);
+    int cacheable = !f->indoors && !blank &&
+                    (buried || type == NAME_TYPE_ITEM0 || type == NAME_TYPE_ITEM1 || type == NAME_TYPE_FTR0 ||
+                     type == NAME_TYPE_FTR1);
+    u32 ckey = 0x80000000u | ((u32)(buried ? 1 : 0) << 16) | (u32)it;
+    int actor_hit = 0;
+    TrkCache* c;
+    int cat;
+
+    if (cacheable && (c = cache_slot(ckey, 0)) != NULL) {
+        snprintf(out, size, "%s", c->name);
+        return c->cat;
+    }
+    out[0] = '\0';
+    cat = pca_world_describe_unit(ux, uz, out, size);
+    if (cat == PCA_CAT_VILLAGER || cat == PCA_CAT_SPECIAL_NPC || cat == PCA_CAT_BUG || cat == PCA_CAT_FISH) {
+        /* an actor stands on the unit; name the item ourselves and retry next scan */
+        actor_hit = 1;
+        cat = PCA_CAT_NONE;
+        out[0] = '\0';
+    }
+    if (cat == PCA_CAT_NONE && out[0]) {
+        /* contract: secondary unit of a multi-unit thing (far half of a bed,
+         * building wall). The main unit is listed instead. */
+        return PCA_CAT_NONE;
+    }
+    if (cat == PCA_CAT_TERRAIN || cat == PCA_CAT_WATER) {
+        /* the world named the ground, not the item on it */
+        cat = PCA_CAT_NONE;
+        out[0] = '\0';
+    }
+    if (!cat_valid(cat) || !out[0]) {
+        if (blank) {
+            return PCA_CAT_NONE;
+        }
+        cat = buried ? PCA_CAT_BURIED : fg_fallback_cat(it, f->indoors);
+        fallback_name(it, buried, cat, out, size);
+    } else if (buried && cat != PCA_CAT_BURIED && cat != PCA_CAT_DANGER) {
+        /* never reveal what is buried */
+        cat = PCA_CAT_BURIED;
+        snprintf(out, size, "Buried object");
+    }
+    if (cacheable && !actor_hit && (c = cache_slot(ckey, 1)) != NULL) {
+        c->cat = (s8)cat;
+        snprintf(c->name, sizeof(c->name), "%s", out);
+    }
+    return cat;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Structures (buildings, landmarks)                                         */
+/* ------------------------------------------------------------------------- */
+
+/* Door check of an enterable building (actors.md 7.3, verified in the
+ * ac_*_move.c_inc check procs): offsets from the actor's world position.
+ * Windows are the game's minus a margin; 0x4000-0x8000 is "between east and
+ * north". */
+static void struct_door(TrkStructInfo* si, int ox, int oz, u16 yaw, int rad, int need_a) {
+    si->ox = (s16)ox;
+    si->oz = (s16)oz;
+    si->yaw = yaw;
+    si->win = 0x1C00;
+    si->rad = (u8)rad;
+    si->need_a = (u8)need_a;
+}
+
+/* Constructor shift of the actor position (ac_shop.c, ac_post_office.c and
+ * ac_needlework_shop.c move it -20,+20; ac_conveni.c -40,0; ac_super.c and
+ * ac_depart.c -20,-20; ac_cottage.c +20,+20). Used when the actor is not
+ * loaded; a loaded actor's own position wins. */
+static void struct_shift(TrkStructInfo* si, int sx, int sz) {
+    si->sx = (s8)sx;
+    si->sz = (s8)sz;
+}
+
+static void struct_info(u16 sid, TrkStructInfo* si) {
+    memset(si, 0, sizeof(*si));
+    si->cls = TRK_SC_SKIP;
+
+    if (sid >= NPC_HOUSE_START && sid < NPC_HOUSE_END) {
+        /* door recess (anchor + 1 south) holds the walk; see ap_set_npc_house */
+        si->cls = TRK_SC_BUILDING;
+        si->oz = 40;
+        si->recess = 1;
+        return;
+    }
+    if (sid < STRUCTURE_START || sid >= STRUCTURE_END) {
+        return;
+    }
+    if (sid >= HOUSE0 && sid <= HOUSE3) {
+        /* aMHS_check_player_sub: within 40 of (W.x + 2*posX, W.z + 40), A, facing
+         * north-west (side 0, door east) or north-east (side 1, door west) */
+        int side = (sid - HOUSE0) & 1;
+        si->cls = TRK_SC_BUILDING;
+        struct_door(si, side ? -40 : 40, 40, side ? 0x6000 : 0xA000, 39, 1);
+        return;
+    }
+    if (sid >= SIGN00 && sid <= SIGN20) {
+        si->cls = TRK_SC_SIGN;
+        si->name = "Reserved lot sign";
+        return;
+    }
+    if (sid >= WINDMILL0 && sid <= WINDMILL4) {
+        si->cls = TRK_SC_POI;
+        si->name = "Windmill";
+        return;
+    }
+    if (sid >= HTABLE0 && sid <= HTABLE2) {
+        si->cls = TRK_SC_POI;
+        si->name = "Harvest Festival table";
+        return;
+    }
+    switch (sid) {
+        /* walk-in doors: radius sqrt(550 / 260 / 240), facing north-east */
+        case SHOP0: si->cls = TRK_SC_BUILDING; si->name = "Nook's Cranny"; struct_door(si, -38, 42, 0x6000, 23, 0); struct_shift(si, -20, 20); break;
+        case SHOP1: si->cls = TRK_SC_BUILDING; si->name = "Nook 'n' Go"; struct_door(si, -14, 76, 0x6000, 16, 0); struct_shift(si, -40, 0); break;
+        case SHOP2: si->cls = TRK_SC_BUILDING; si->name = "Nookway"; struct_door(si, -38, 96, 0x6000, 15, 0); struct_shift(si, -20, -20); break;
+        case SHOP3: si->cls = TRK_SC_BUILDING; si->name = "Nookington's"; struct_door(si, -38, 96, 0x6000, 15, 0); struct_shift(si, -20, -20); break;
+        /* A doors: radius sqrt(360), facing north-east */
+        case POST_OFFICE: si->cls = TRK_SC_BUILDING; si->name = "Post office"; struct_door(si, -40, 50, 0x6000, 18, 1); struct_shift(si, -20, 20); break;
+        case NEEDLEWORK_SHOP: si->cls = TRK_SC_BUILDING; si->name = "Able Sisters"; struct_door(si, -40, 50, 0x6000, 18, 1); struct_shift(si, -20, 20); break;
+        case TRAIN_STATION: si->cls = TRK_SC_BUILDING; si->name = "Train station"; si->oz = 40; break;
+        /* walk-in: radius sqrt(1100), facing north-west */
+        case POLICE_STATION: si->cls = TRK_SC_BUILDING; si->name = "Police station"; struct_door(si, 24, 40, 0xA000, 33, 0); break;
+        /* walk-in, facing north within 45 degrees */
+        case BROKER_TENT: si->cls = TRK_SC_BUILDING; si->name = "Redd's tent"; struct_door(si, 0, 60, 0x8000, 28, 0); break;
+        case FORTUNE_TENT: si->cls = TRK_SC_BUILDING; si->name = "Katrina's tent"; struct_door(si, 0, 60, 0x8000, 21, 0); break;
+        case KAMAKURA: si->cls = TRK_SC_BUILDING; si->name = "Igloo"; struct_door(si, 0, 40, 0x8000, 39, 0); break;
+        case TENT: si->cls = TRK_SC_BUILDING; si->name = "Camping tent"; struct_door(si, 0, 40, 0x8000, 39, 0); break;
+        case MUSEUM: si->cls = TRK_SC_BUILDING; si->name = "Museum"; struct_door(si, 0, 100, 0x8000, 33, 0); break;
+        /* A, within 40 of world.position + 20 (itself shifted +20,+20 in the ct), facing north-west */
+        case COTTAGE_MY: si->cls = TRK_SC_BUILDING; si->name = "Your island cottage"; struct_door(si, 20, 20, 0xA000, 39, 1); struct_shift(si, 20, 20); break;
+        /* item_in_front == DUMMY_COTTAGE_NPC (anchor) + A, door recess like a villager house */
+        case COTTAGE_NPC: si->cls = TRK_SC_BUILDING; si->name = "Islander's cottage"; si->oz = 40; si->recess = 1; break;
+        case WISHING_WELL: si->cls = TRK_SC_FACILITY; si->name = "Wishing well"; break;
+        case DUMP: si->cls = TRK_SC_FACILITY; si->name = "Dump"; break;
+        case BOAT: si->cls = TRK_SC_FACILITY; si->name = "Kapp'n's boat"; break;
+        case PORT_SIGN: si->cls = TRK_SC_SIGN; si->name = "Dock sign"; break;
+        case DESIGNER_CAR: si->cls = TRK_SC_POI; si->name = "Gracie's car"; break;
+        case SAKURA_TABLE0:
+        case SAKURA_TABLE1: si->cls = TRK_SC_POI; si->name = "Picnic mat"; break;
+        case AEROBICS_RADIO: si->cls = TRK_SC_POI; si->name = "Aerobics radio"; break;
+        case FIREWORKS_STALL0:
+        case FIREWORKS_STALL1:
+        case NEWYEAR_SHRINE0:
+        case NEWYEAR_SHRINE1: si->cls = TRK_SC_POI; si->name = "Festival stand"; break;
+        case NEWYEAR_TABLE: si->cls = TRK_SC_POI; si->name = "Fortune table"; break;
+        case NEWYEAR_COUNTDOWN0:
+        case NEWYEAR_COUNTDOWN1: si->cls = TRK_SC_POI; si->name = "Countdown board"; break;
+        case SPORTSFAIR_BALLS_RED:
+        case SPORTSFAIR_BALLS_WHITE: si->cls = TRK_SC_POI; si->name = "Ball toss balls"; break;
+        case SPORTSFAIR_BASKET_RED:
+        case SPORTSFAIR_BASKET_WHITE: si->cls = TRK_SC_POI; si->name = "Ball toss basket"; break;
+        case FISHCHECK_STAND0:
+        case FISHCHECK_STAND1: si->cls = TRK_SC_POI; si->name = "Fishing tourney stand"; break;
+        case KOINOBORI_WINDSOCK: si->cls = TRK_SC_POI; si->name = "Carp streamer"; break;
+        case LOTUS: si->cls = TRK_SC_POI; si->name = "Lotus pond"; break;
+        case MIKANBOX: si->cls = TRK_SC_POI; si->name = "Orange crate"; break;
+        case DOUZOU: si->cls = TRK_SC_POI; si->name = "Statue"; break;
+        case TOUDAI: si->cls = TRK_SC_POI; si->name = "Lighthouse"; break;
+        case GHOG: si->cls = TRK_SC_POI; si->name = "Groundhog Day stand"; break;
+        case BRIDGE_A0:
+        case BRIDGE_A1: si->cls = TRK_SC_POI; si->name = "Bridge"; break;
+        case FLAG: si->cls = TRK_SC_POI; si->name = "Town flag"; break;
+        default: break; /* trains, waterfalls */
+    }
+}
+
+/* Intro (SCENE_FG, INTRO_DEMO action DECIDE_HOUSE during the first intro):
+ * the new player is choosing one of the four houses (scenes-flow 6.3). */
+static int intro_choosing_house(const PCAFrame* f) {
+    mDemo_Clip_c* clip;
+
+    if (f->scene != SCENE_FG || f->indoors || !mEv_CheckFirstIntro()) {
+        return 0;
+    }
+    clip = Common_Get(clip).demo_clip;
+    if (clip == NULL || clip->type != mDemo_CLIP_TYPE_INTRO_DEMO || clip->demo_class == NULL) {
+        return 0;
+    }
+    return ((INTRO_DEMO_ACTOR*)clip->demo_class)->action == TRK_INTRO_DECIDE_HOUSE;
+}
+
+static int s_intro_houses = 0;    /* intro_choosing_house() at the last scan */
+static int s_intro_presel = 0;    /* a house was preselected for this house choice */
+
+/* Exact door point of player house sid: the MY_HOUSE actor's arg0_f/arg1_f
+ * (ac_my_house.c:166-172, checked by aMHS_check_player_sub). 0 when the actor
+ * is not loaded. Read-only. */
+static int house_door_point(u16 sid, float* x, float* z) {
+    GAME_PLAY* play = (GAME_PLAY*)g_pca.play;
+    ACTOR* a;
+
+    if (play == NULL || g_pca.game_class != PCA_GAME_PLAY) {
+        return 0;
+    }
+    a = Actor_info_fgName_search(&play->actor_info, (mActor_name_t)sid, ACTOR_PART_ITEM);
+    if (a == NULL || a->id != mAc_PROFILE_MYHOUSE || a->ct_proc != NULL || a->mv_proc == NULL) {
+        return 0;
+    }
+    *x = ((STRUCTURE_ACTOR*)a)->arg0_f;
+    *z = ((STRUCTURE_ACTOR*)a)->arg1_f;
+    return 1;
+}
+
+/* House index order of the intro tables: 0 NW, 1 NE, 2 SW, 3 SE. */
+static const char* const s_house_dir_name[4] = { "North-west", "North-east", "South-west", "South-east" };
+
+static void player_house_name(int idx, char* out, int size) {
+    mHm_hs_c* h;
+    Private_c* me = Common_Get(now_private);
+    char who[32];
+
+    if (idx < 0 || idx >= PLAYER_NUM) {
+        snprintf(out, size, "House");
+        return;
+    }
+    h = Save_GetPointer(homes[idx]);
+    if (s_intro_houses && idx < 4) {
+        /* choosing a house: "North-west house, free" / "North-east house, Ann's" */
+        if (mPr_NullCheckPersonalID(&h->ownerID)) {
+            snprintf(out, size, "%s house, free", s_house_dir_name[idx]);
+            return;
+        }
+        who[0] = '\0';
+        pca_text_from_game(who, sizeof(who), h->ownerID.player_name, PLAYER_NAME_LEN, PCA_TXT_TRIM);
+        if (who[0]) {
+            snprintf(out, size, "%s house, %s's", s_house_dir_name[idx], who);
+        } else {
+            snprintf(out, size, "%s house, taken", s_house_dir_name[idx]);
+        }
+        return;
+    }
+    if (mPr_NullCheckPersonalID(&h->ownerID)) {
+        snprintf(out, size, "Empty house");
+        return;
+    }
+    if (me && me->player_ID.land_id == h->ownerID.land_id && me->player_ID.player_id == h->ownerID.player_id &&
+        memcmp(me->player_ID.player_name, h->ownerID.player_name, PLAYER_NAME_LEN) == 0) {
+        snprintf(out, size, "Your house");
+        return;
+    }
+    who[0] = '\0';
+    pca_text_from_game(who, sizeof(who), h->ownerID.player_name, PLAYER_NAME_LEN, PCA_TXT_TRIM);
+    if (who[0]) {
+        snprintf(out, size, "%s's house", who);
+    } else {
+        snprintf(out, size, "Player house");
+    }
+}
+
+static void struct_name(u16 sid, const TrkStructInfo* si, char* out, int size) {
+    char who[32];
+
+    if (sid >= NPC_HOUSE_START && sid < NPC_HOUSE_END) {
+        npc_name_id_cached((u16)NPC_HOUSE_ID_TO_NPC_ID(sid), who, sizeof(who));
+        if (who[0]) {
+            snprintf(out, size, "%s's house", who);
+        } else {
+            snprintf(out, size, "Villager house");
+        }
+    } else if (sid >= HOUSE0 && sid <= HOUSE3) {
+        player_house_name(sid - HOUSE0, out, size);
+    } else if (sid == COTTAGE_NPC) {
+        u16 id = Save_Get(island).animal.id.npc_id;
+        who[0] = '\0';
+        if (ITEM_NAME_GET_TYPE(id) == NAME_TYPE_NPC) {
+            npc_name_id_cached(id, who, sizeof(who));
+        }
+        if (who[0]) {
+            snprintf(out, size, "%s's cottage", who);
+        } else {
+            snprintf(out, size, "%s", si->name ? si->name : "Cottage");
+        }
+    } else {
+        snprintf(out, size, "%s", si->name ? si->name : "Building");
+    }
+}
+
+/* Spawned structures leave a DUMMY_* placeholder at their anchor. */
+static u16 dummy_to_struct(u16 it, int ax, int az) {
+    if (ITEM_IS_DUMMY_NPC_HOUSE(it)) return (u16)(NPC_HOUSE_START + (it - DUMMY_NPC_HOUSE_START));
+    if (it >= DUMMY_HOUSE0 && it <= DUMMY_HOUSE3) return (u16)(HOUSE0 + (it - DUMMY_HOUSE0));
+    if (it >= DUMMY_SHOP0 && it <= DUMMY_SHOP3) return (u16)(SHOP0 + (it - DUMMY_SHOP0));
+    switch (it) {
+        case DUMMY_POST_OFFICE: /* same value as DUMMY_NEEDLEWORK_SHOP */
+            return (mFI_BkNum2BlockKind(ax >> 4, az >> 4) & mRF_BLOCKKIND_TAILORS) ? NEEDLEWORK_SHOP : POST_OFFICE;
+        case DUMMY_STATION: return TRAIN_STATION;
+        case DUMMY_POLICE_STATION: return POLICE_STATION;
+        case DUMMY_SHRINE: return WISHING_WELL;
+        case DUMMY_BROKER_SHOP: return BROKER_TENT;
+        case DUMMY_BUGGY: return FORTUNE_TENT;
+        case DUMMY_CAR: return DESIGNER_CAR;
+        case DUMMY_KAMAKURA: return KAMAKURA;
+        case DUMMY_GOZA: return SAKURA_TABLE0;
+        case DUMMY_RADIO: return AEROBICS_RADIO;
+        case DUMMY_YATAI: return FIREWORKS_STALL0; /* same value as DUMMY_TUKIMI */
+        case DUMMY_MIKUJI: return NEWYEAR_TABLE;
+        case DUMMY_COUNT: return NEWYEAR_COUNTDOWN0;
+        case DUMMY_COUNT02: return NEWYEAR_COUNTDOWN1;
+        case DUMMY_TAMA: return SPORTSFAIR_BALLS_RED;
+        case DUMMY_TURI: return FISHCHECK_STAND0;
+        case DUMMY_KOINOBORI: return KOINOBORI_WINDSOCK;
+        case DUMMY_DUMP: return DUMP;
+        case DUMMY_WINDMILL: return WINDMILL0;
+        case DUMMY_LOTUS: return LOTUS;
+        case DUMMY_MIKANBOX: return MIKANBOX;
+        case DUMMY_DOUZOU: return DOUZOU;
+        case DUMMY_MUSEUM: return MUSEUM;
+        case DUMMY_BRIDGE: return BRIDGE_A0;
+        case DUMMY_FLAG: return FLAG;
+        case DUMMY_COTTAGE_MY: return COTTAGE_MY;
+        case DUMMY_COTTAGE_NPC: return COTTAGE_NPC;
+        case DUMMY_GHOG: return GHOG;
+        case DUMMY_HTABLE: return HTABLE0;
+        case DUMMY_TENT: return TENT;
+        case DUMMY_BOAT: return BOAT; /* outdoors only: RSV_POLICE_ITEM_0 shares the value */
+        default: return 0;
+    }
+}
+
+/* World position of the loaded structure actor sid anchored at (ax, az)
+ * (after its constructor's shift); 0 when it is not loaded. Read-only. */
+static int struct_actor_pos(u16 sid, int ax, int az, float* x, float* z) {
+    GAME_PLAY* play = (GAME_PLAY*)g_pca.play;
+    int guard = 0;
+
+    if (play == NULL || g_pca.game_class != PCA_GAME_PLAY) {
+        return 0;
+    }
+    for (ACTOR* a = play->actor_info.list[ACTOR_PART_ITEM].actor; a && guard < TRK_ACTOR_GUARD;
+         a = a->next_actor, guard++) {
+        if (a->npc_id != sid || a->ct_proc != NULL || a->mv_proc == NULL) {
+            continue;
+        }
+        if (abs(w2u(a->home.position.x) - ax) > 1 || abs(w2u(a->home.position.z) - az) > 1) {
+            continue;
+        }
+        *x = a->world.position.x;
+        *z = a->world.position.z;
+        return 1;
+    }
+    return 0;
+}
+
+/* Villager (index into Save animals) who lives in villager house sid, or -1. */
+static int house_animal_idx(u16 sid) {
+    u16 id = (u16)NPC_HOUSE_ID_TO_NPC_ID(sid);
+
+    for (int i = 0; i < ANIMAL_NUM_MAX; i++) {
+        if (Save_Get(animals[i]).id.npc_id == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Open unit beside door point (px, pz) where the player can stand within rad
+ * of it (the unit's nearest point kept 8 units off its edges for the body),
+ * reachable on foot; 0 when there is none. The north-east doors (Nook's
+ * shops, post office, Able Sisters) put the point on the west edge of a
+ * raised door unit: the open corner unit west of it is where A works, while
+ * nav's adjacent stop would pick the south side, behind the raised corner. */
+static int door_stand_unit(float px, float pz, int rad, int* ox, int* oz) {
+    int cx = w2u(px), cz = w2u(pz), found = 0;
+    float best = (float)rad;
+
+    for (int dz = -1; dz <= 1; dz++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int x = cx + dx, z = cz + dz;
+            float nx, nz, d;
+
+            if ((dx | dz) == 0 || !pca_world_unit_walkable(x, z) || pca_nav_path_distance(x, z) < 0) {
+                continue;
+            }
+            nx = fminf(fmaxf(px, x * 40.0f + 8.0f), x * 40.0f + 32.0f);
+            nz = fminf(fmaxf(pz, z * 40.0f + 8.0f), z * 40.0f + 32.0f);
+            d = sqrtf((nx - px) * (nx - px) + (nz - pz) * (nz - pz));
+            if (d < best) {
+                best = d;
+                *ox = x;
+                *oz = z;
+                found = 1;
+            }
+        }
+    }
+    return found;
+}
+
+/* Records a structure at anchor (ax, az) and adds its tracker entry. */
+static void add_structure(u16 sid, int ax, int az) {
+    TrkStructInfo si;
+    TrkStruct* s;
+    TrkObj* o;
+    char name[TRK_NAME];
+    int ux, uz, tx, tz, adjacent, apflags;
+    float door_x, door_z;
+
+    for (int i = 0; i < s_nstruct; i++) {
+        if (s_struct[i].ax == ax && s_struct[i].az == az) {
+            return;
+        }
+    }
+    struct_info(sid, &si);
+    if (si.cls == TRK_SC_SKIP || s_nstruct >= TRK_STRUCT_MAX) {
+        return;
+    }
+    s = &s_struct[s_nstruct++];
+    memset(s, 0, sizeof(*s));
+    s->sid = sid;
+    s->ax = (s16)ax;
+    s->az = (s16)az;
+
+    door_x = ax * 40.0f + 20.0f + si.sx + si.ox;
+    door_z = az * 40.0f + 20.0f + si.sz + si.oz;
+    apflags = si.need_a ? TRK_APF_NEED_A : 0;
+    if (sid >= HOUSE0 && sid <= HOUSE3) {
+        float hx, hz;
+        /* the actor's own door point when loaded (sanity: near the computed one) */
+        if (house_door_point(sid, &hx, &hz) && fabsf(hx - door_x) < 80.0f && fabsf(hz - door_z) < 80.0f) {
+            door_x = hx;
+            door_z = hz;
+        }
+        apflags |= ((sid - HOUSE0) & 1) ? TRK_APF_DIAG_W : TRK_APF_DIAG_E;
+    } else if (si.win != 0 && !si.recess) {
+        float wx, wz;
+        if (sid == COTTAGE_MY) {
+            apflags |= TRK_APF_DIAG_E; /* also xOffs + zOffs < 40 (ac_cottage.c:340) */
+        }
+        /* the check runs against the loaded actor's position (sanity: near the computed one) */
+        if (struct_actor_pos(sid, ax, az, &wx, &wz) && fabsf(wx + si.ox - door_x) < 60.0f &&
+            fabsf(wz + si.oz - door_z) < 60.0f) {
+            door_x = wx + si.ox;
+            door_z = wz + si.oz;
+        }
+    }
+    ux = w2u(door_x);
+    uz = w2u(door_z);
+    if (si.recess) {
+        /* walk next to the anchor: the only open neighbour is the door recess,
+         * so nav stops there facing north; then press north and A (G10) */
+        tx = ax;
+        tz = az;
+        adjacent = 1;
+        ap_set_npc_house(&s->ap, ax, az,
+                         (sid >= NPC_HOUSE_START && sid < NPC_HOUSE_END) ? house_animal_idx(sid) : -1);
+    } else if (si.win != 0) {
+        /* stop next to the door unit (it is often inside the raised footprint,
+         * which the world reports as standable but no path reaches), then
+         * walk into the door point inside the facing window */
+        int stx, stz;
+        tx = ux;
+        tz = uz;
+        adjacent = 1;
+        if (!(sid >= HOUSE0 && sid <= HOUSE3) && si.yaw == 0x6000 &&
+            door_stand_unit(door_x, door_z, si.rad, &stx, &stz)) {
+            /* north-east door (its point on the edge of the raised door
+             * unit): walk onto the open unit where the door works, the same
+             * unit the game puts you on when you come out (W.x - 64, W.z + 64
+             * for the post office) */
+            tx = stx;
+            tz = stz;
+            adjacent = 0;
+        }
+        ap_set_door(&s->ap, door_x, door_z, si.yaw, si.win, si.rad, apflags);
+    } else {
+        tx = ux;
+        tz = uz;
+        adjacent = !pca_world_unit_walkable(tx, tz);
+    }
+    s->ux = (s16)ux;
+    s->uz = (s16)uz;
+    s->tx = (s16)tx;
+    s->tz = (s16)tz;
+    s->adjacent = (s8)adjacent;
+
+    struct_name(sid, &si, name, sizeof(name));
+    switch (si.cls) {
+        case TRK_SC_BUILDING:
+            o = add_obj(TRK_KEY(TRK_K_BUILDING, TRK_UNIT_KEY(ax, az)), PCA_CAT_BUILDING, ux, uz, tx, tz, adjacent,
+                        name);
+            if (o) {
+                o->ap = s->ap;
+            }
+            break;
+        case TRK_SC_POI:
+            add_obj(TRK_KEY(TRK_K_POI, 0x1000000u | TRK_UNIT_KEY(ax, az)), PCA_CAT_POI, ux, uz, tx, tz, adjacent,
+                    name);
+            break;
+        case TRK_SC_SIGN:
+            o = add_obj(TRK_KEY(TRK_K_FG, TRK_UNIT_KEY(ax, az)), PCA_CAT_SIGN, ax, az, ax, az, 1, name);
+            if (o) {
+                ap_set_probe(&o->ap, ax, az);
+            }
+            break;
+        default:
+            break; /* facility: used by the block-kind POIs */
+    }
+}
+
+/* Index of a recorded structure with sid in [lo, hi], preferring block (bx, bz). */
+static int find_struct(u16 lo, u16 hi, int bx, int bz) {
+    int any = -1;
+
+    for (int i = 0; i < s_nstruct; i++) {
+        const TrkStruct* s = &s_struct[i];
+        if (s->sid < lo || s->sid > hi) {
+            continue;
+        }
+        if ((s->ax >> 4) == bx && (s->az >> 4) == bz) {
+            return i;
+        }
+        if (any < 0) {
+            any = i;
+        }
+    }
+    return any;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Doors (indoor exits and stairs: WARP units)                               */
+/* ------------------------------------------------------------------------- */
+
+static void warp_fallback_name(const PCAFrame* f, u16 it, char* out, int size) {
+    GAME_PLAY* play = (GAME_PLAY*)f->play;
+    int n = it - DOOR_START;
+
+    if (it >= EXIT_DOOR) {
+        snprintf(out, size, "Exit");
+        return;
+    }
+    if (play && play->door_info.door_data_p && n >= 0 && n < play->door_info.num_doors) {
+        const char* sn = pca_scene_name(play->door_info.door_data_p[n].next_scene_id);
+        if (sn && sn[0]) {
+            snprintf(out, size, "Door to %s", sn);
+            return;
+        }
+    }
+    snprintf(out, size, "Door");
+}
+
+static void add_warp(const PCAFrame* f, int ux, int uz, u16 it) {
+    char name[TRK_NAME];
+    int cat;
+
+    /* exits are two or more units wide: keep one entry per door (an
+     * unreachable twin with the same name is also dropped in finish_scan) */
+    for (int i = 0; i < s_nwarp; i++) {
+        if (s_warp[i].id == it && abs(s_warp[i].ux - ux) <= 2 && abs(s_warp[i].uz - uz) <= 2) {
+            return;
+        }
+    }
+    if (s_nwarp < TRK_WARP_MAX) {
+        s_warp[s_nwarp].id = it;
+        s_warp[s_nwarp].ux = (s16)ux;
+        s_warp[s_nwarp].uz = (s16)uz;
+        s_nwarp++;
+    }
+    name[0] = '\0';
+    cat = pca_world_describe_unit(ux, uz, name, sizeof(name));
+    if (!((cat == PCA_CAT_DOOR || cat == PCA_CAT_BUILDING) && name[0])) {
+        warp_fallback_name(f, it, name, sizeof(name));
+    }
+    add_obj(TRK_KEY(TRK_K_DOOR, TRK_UNIT_KEY(ux, uz)), PCA_CAT_BUILDING, ux, uz, ux, uz, 0, name);
+}
+
+/* ------------------------------------------------------------------------- */
+/* FG scan                                                                   */
+/* ------------------------------------------------------------------------- */
+
+/* A unit of a multi-unit piece of shop / Redd furniture repeats the name of
+ * a neighbour that is already listed. */
+static int fg_duplicate(int cat, int ux, int uz, const char* name, int first) {
+    for (int i = s_nobj - 1; i >= first && i >= s_nobj - 40; i--) {
+        const TrkObj* o = &s_obj[i];
+        if (o->cat == cat && abs(o->ux - ux) <= 1 && abs(o->uz - uz) <= 1 && strcmp(o->name, name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Bulletin board / town map / tune board: read from the south facing north
+ * (m_submenu.c: facing within 45 degrees of north and item_in_front). */
+static int is_board(u16 it) {
+    return it == MESSAGE_BOARD0 || it == MESSAGE_BOARD1 || it == MAP_BOARD0 || it == MAP_BOARD1 ||
+           it == MUSIC_BOARD0 || it == MUSIC_BOARD1;
+}
+
+/* Walk target and approach for an FG object next to which the player acts. */
+static void fg_target(TrkObj* o, u16 it) {
+    int sx = o->ux, sz = o->uz + 1;
+    int mb = -1;
+
+    ap_set_probe(&o->ap, o->ux, o->uz);
+    if (ITEM_IS_DUMMY_MAILBOX(it)) {
+        mb = it - DUMMY_MAILBOX0;
+    } else if (it >= ACTOR_PROP_MAILBOX0 && it <= ACTOR_PROP_MAILBOX3) {
+        mb = it - ACTOR_PROP_MAILBOX0;
+    }
+    if (mb >= 0) {
+        /* aMBX_check_take_mail: the player must stand within 38 degrees of the
+         * mailbox's rotation - 45 (south-east for 0/2, south-west for 1/3) */
+        sx = o->ux + ((mb & 1) ? -1 : 1);
+    } else if (!is_board(it)) {
+        return; /* stop on any side, facing it */
+    }
+    if (pca_world_unit_walkable(sx, sz)) {
+        o->gx = (s16)sx;
+        o->gz = (s16)sz;
+        o->adjacent = 0;
+    }
+}
+
+/* Goods in Nook's shops and Redd's tent, and lost-and-found items, are bought
+ * or claimed with A once item_in_front is on them (gaps G1-G3): the approach
+ * ends with that hint. Sold-out spots get none. On Nook's raffle days the
+ * floor holds prizes and A starts the raffle talk (ac_shop_design.c:283). */
+static void fg_trade_hint(TrkObj* o, int scene, u16 it) {
+    if (it >= RSV_SHOP_SOLD_PAPER && it <= RSV_SHOP_SOLD_SIGNBOARD) {
+        return;
+    }
+    switch (scene) {
+        case SCENE_SHOP0:
+        case SCENE_CONVENI:
+        case SCENE_SUPER:
+        case SCENE_DEPART:
+        case SCENE_DEPART_2:
+            /* TRK_APF_NOOK: during the part-time job he refuses ("that's for my customers") */
+            o->ap.flags |= TRK_APF_NEED_A | TRK_APF_NOOK |
+                           (Common_Get(tanuki_shop_status) == mSP_TANUKI_SHOP_STATUS_FUKUBIKI ? TRK_APF_RAFFLE
+                                                                                               : TRK_APF_BUY);
+            break;
+        case SCENE_BROKER_SHOP:
+            o->ap.flags |= TRK_APF_NEED_A | TRK_APF_BUY;
+            break;
+        case SCENE_POLICE_BOX:
+            o->ap.flags |= TRK_APF_NEED_A | TRK_APF_CLAIM;
+            break;
+        default:
+            break;
+    }
+}
+
+static void fg_unit(const PCAFrame* f, int ux, int uz, u16 it, int buried, int first) {
+    char name[TRK_NAME];
+    int type = ITEM_NAME_GET_TYPE(it);
+    int blank = it == EMPTY_NO || it == RSV_NO;
+    int cat, adjacent;
+    TrkObj* o;
+
+    if (it == RSV_WALL_NO || it == RSV_DOOR) {
+        return;
+    }
+    if (f->indoors && museum_exhibit_unit(f->scene, ux, uz)) {
+        return; /* listed from the exhibit tables (scan_museum) */
+    }
+    if (blank && (buried || !f->indoors)) {
+        return; /* outdoors blank units are ground; indoors furniture / goods may sit there */
+    }
+    if (it == FENCE0 || it == FENCE1 || it == WOOD_FENCE) {
+        return; /* fence rows would flood the lists */
+    }
+    if (!blank && !buried && !f->indoors) {
+        u16 sid = 0;
+        if (type == NAME_TYPE_STRUCT) {
+            sid = it;
+        } else if (type == NAME_TYPE_PAD15) {
+            sid = dummy_to_struct(it, ux, uz);
+        }
+        if (sid) {
+            add_structure(sid, ux, uz);
+            return;
+        }
+    }
+    if (!buried && type == NAME_TYPE_WARP) {
+        add_warp(f, ux, uz, it);
+        return;
+    }
+    if (!buried && type == NAME_TYPE_ITEM2) {
+        return; /* moving-object spawn markers (balls, airplanes) */
+    }
+    if (s_nobj >= TRK_FG_MAX) {
+        return;
+    }
+    cat = describe_fg(f, ux, uz, it, buried, blank, name, sizeof(name));
+    if (cat == PCA_CAT_DOOR) {
+        cat = PCA_CAT_BUILDING;
+    }
+    switch (cat) {
+        case PCA_CAT_VILLAGER:
+        case PCA_CAT_SPECIAL_NPC:
+        case PCA_CAT_BUG:
+        case PCA_CAT_FISH:
+        case PCA_CAT_MARK:
+            return; /* these come from actors / markers only */
+        default:
+            break;
+    }
+    if (cat == PCA_CAT_FURNITURE && f->indoors && f->scene == SCENE_MUSEUM_ROOM_FOSSIL) {
+        cat = PCA_CAT_SIGN; /* fossil stands: exhibits are under Signs in every museum room */
+    }
+    if (!cat_valid(cat) || s_cat_rank[cat] < 0) {
+        return;
+    }
+    if (f->indoors && (blank || it == RSV_FE1F) && fg_duplicate(cat, ux, uz, name, first)) {
+        return;
+    }
+    adjacent = 1;
+    if (cat == PCA_CAT_BUILDING) {
+        adjacent = !pca_world_unit_walkable(ux, uz);
+    }
+    o = add_obj(TRK_KEY(TRK_K_FG, TRK_UNIT_KEY(ux, uz)), cat, ux, uz, ux, uz, adjacent, name);
+    if (o && adjacent) {
+        fg_target(o, it);
+        if (cat == PCA_CAT_ITEM && f->indoors) {
+            fg_trade_hint(o, f->scene, it);
+        }
+    }
+}
+
+static void scan_block(const PCAFrame* f, int bx, int bz, int ux0, int uz0, int ux1, int uz1) {
+    mActor_name_t* items = mFI_BkNumtoUtFGTop(bx, bz);
+    u16* dep = NULL;
+    int first = s_nobj;
+
+    if (!items) {
+        return;
+    }
+    if (!f->indoors) {
+        dep = mFI_GetDepositP(bx, bz);
+    }
+    for (int z = 0; z < UT_Z_NUM; z++) {
+        int uz = bz * UT_Z_NUM + z;
+        if (uz < uz0 || uz > uz1) {
+            continue;
+        }
+        for (int x = 0; x < UT_X_NUM; x++) {
+            int ux = bx * UT_X_NUM + x;
+            u16 it;
+            int buried;
+
+            if (ux < ux0 || ux > ux1) {
+                continue;
+            }
+            it = items[z * UT_X_NUM + x];
+            if ((it == EMPTY_NO || it == RSV_NO) && !f->indoors) {
+                continue;
+            }
+            buried = dep ? ((dep[z] >> x) & 1) : 0;
+            fg_unit(f, ux, uz, it, buried, first);
+        }
+    }
+}
+
+/* Scans the field's blocks in rings around the player so that, if the list
+ * fills up, the nearest objects are the ones kept. */
+static void scan_fg(const PCAFrame* f) {
+    int bxmax = mFI_GetBlockXMax(), bzmax = mFI_GetBlockZMax();
+    int ux0 = 0, uz0 = 0, ux1, uz1;
+    int wx0, wz0, wx1, wz1;
+    int pbx, pbz, rmax;
+
+    if (bxmax <= 0 || bzmax <= 0) {
+        return;
+    }
+    ux1 = bxmax * UT_X_NUM - 1;
+    uz1 = bzmax * UT_Z_NUM - 1;
+    if (pca_world_field_bounds(&wx0, &wz0, &wx1, &wz1) && wx1 >= wx0 && wz1 >= wz0) {
+        if (wx0 > ux0) ux0 = wx0;
+        if (wz0 > uz0) uz0 = wz0;
+        if (wx1 < ux1) ux1 = wx1;
+        if (wz1 < uz1) uz1 = wz1;
+    }
+    pbx = f->ux >> 4;
+    pbz = f->uz >> 4;
+    if (pbx < 0) pbx = 0;
+    if (pbz < 0) pbz = 0;
+    if (pbx >= bxmax) pbx = bxmax - 1;
+    if (pbz >= bzmax) pbz = bzmax - 1;
+    rmax = bxmax > bzmax ? bxmax : bzmax;
+    for (int r = 0; r <= rmax; r++) {
+        for (int bz = pbz - r; bz <= pbz + r; bz++) {
+            for (int bx = pbx - r; bx <= pbx + r; bx++) {
+                int ring = abs(bx - pbx) > abs(bz - pbz) ? abs(bx - pbx) : abs(bz - pbz);
+                if (ring != r || bx < 0 || bz < 0 || bx >= bxmax || bz >= bzmax) {
+                    continue;
+                }
+                scan_block(f, bx, bz, ux0, uz0, ux1, uz1);
+            }
+        }
+    }
+}
+
+/* Structures whose anchor reads RSV_NO while the actor is alive. */
+static void scan_structure_actors(GAME_PLAY* play, const PCAFrame* f) {
+    int guard = 0;
+
+    if (f->indoors) {
+        return;
+    }
+    for (ACTOR* a = play->actor_info.list[ACTOR_PART_ITEM].actor; a && guard < TRK_ACTOR_GUARD;
+         a = a->next_actor, guard++) {
+        if (a->ct_proc != NULL || a->mv_proc == NULL) {
+            continue;
+        }
+        if (ITEM_NAME_GET_TYPE(a->npc_id) != NAME_TYPE_STRUCT) {
+            continue;
+        }
+        add_structure(a->npc_id, w2u(a->home.position.x), w2u(a->home.position.z));
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Points of interest from block kinds                                       */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    u32 kind;
+    const char* name;
+    u16 lo, hi, alt;      /* structure ids to look for in the block */
+    int use_struct_name;
+} TrkPoiKind;
+
+static const TrkPoiKind s_poi_kinds[] = {
+    { mRF_BLOCKKIND_STATION, "Train station", TRAIN_STATION, TRAIN_STATION, 0, 0 },
+    { mRF_BLOCKKIND_SHOP, "Nook's shop", SHOP0, SHOP3, 0, 1 },
+    { mRF_BLOCKKIND_POSTOFFICE, "Post office", POST_OFFICE, POST_OFFICE, 0, 0 },
+    { mRF_BLOCKKIND_POLICE, "Police station", POLICE_STATION, POLICE_STATION, 0, 0 },
+    { mRF_BLOCKKIND_MUSEUM, "Museum", MUSEUM, MUSEUM, 0, 0 },
+    { mRF_BLOCKKIND_TAILORS, "Able Sisters", NEEDLEWORK_SHOP, NEEDLEWORK_SHOP, 0, 0 },
+    { mRF_BLOCKKIND_DUMP, "Dump", DUMP, DUMP, 0, 0 },
+    { mRF_BLOCKKIND_SHRINE, "Wishing well", WISHING_WELL, WISHING_WELL, 0, 0 },
+    { mRF_BLOCKKIND_DOCK, "Dock", BOAT, BOAT, PORT_SIGN, 0 },
+};
+#define TRK_NUM_POI_KINDS ((int)(sizeof(s_poi_kinds) / sizeof(s_poi_kinds[0])))
+
+static void scan_poi_kinds(const PCAFrame* f) {
+    int bxmax, bzmax;
+
+    if (f->indoors) {
+        return;
+    }
+    bxmax = mFI_GetBlockXMax();
+    bzmax = mFI_GetBlockZMax();
+    for (int k = 0; k < TRK_NUM_POI_KINDS; k++) {
+        const TrkPoiKind* pk = &s_poi_kinds[k];
+        int done = 0;
+
+        for (int bz = 0; bz < bzmax && !done; bz++) {
+            for (int bx = 0; bx < bxmax && !done; bx++) {
+                char name[TRK_NAME];
+                int si, ux, uz, tx, tz, adjacent;
+                TrkObj* o;
+
+                if (!(mFI_BkNum2BlockKind(bx, bz) & pk->kind)) {
+                    continue;
+                }
+                done = 1;
+                si = find_struct(pk->lo, pk->hi, bx, bz);
+                if (si < 0 && pk->alt) {
+                    si = find_struct(pk->alt, pk->alt, bx, bz);
+                }
+                if (si >= 0) {
+                    TrkStructInfo info;
+                    ux = s_struct[si].ux;
+                    uz = s_struct[si].uz;
+                    tx = s_struct[si].tx;
+                    tz = s_struct[si].tz;
+                    adjacent = s_struct[si].adjacent;
+                    struct_info(s_struct[si].sid, &info);
+                    if (pk->use_struct_name) {
+                        struct_name(s_struct[si].sid, &info, name, sizeof(name));
+                    } else {
+                        snprintf(name, sizeof(name), "%s", pk->name);
+                    }
+                } else {
+                    ux = tx = bx * UT_X_NUM + UT_X_NUM / 2;
+                    uz = tz = bz * UT_Z_NUM + UT_Z_NUM / 2;
+                    adjacent = 1;
+                    snprintf(name, sizeof(name), "%s", pk->name);
+                }
+                o = add_obj(TRK_KEY(TRK_K_POI, k), PCA_CAT_POI, ux, uz, tx, tz, adjacent, name);
+                if (o && si >= 0) {
+                    o->ap = s_struct[si].ap;
+                }
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Actors                                                                    */
+/* ------------------------------------------------------------------------- */
+
+/* An NPC actor the tracker lists: alive, shown and on the field (a villager
+ * inside their house keeps a hidden actor outside, actors.md 5.9). */
+static int npc_listable(ACTOR* a) {
+    NPC_ACTOR* n = (NPC_ACTOR*)a;
+
+    if (a->ct_proc != NULL || a->mv_proc == NULL) {
+        return 0;
+    }
+    if ((a->state_bitfield & ACTOR_STATE_INVISIBLE) || n->condition_info.hide_flg) {
+        return 0;
+    }
+    if (a->world.position.x < 0.0f || a->world.position.z < 0.0f) {
+        return 0; /* parked off the field (same test as the world module) */
+    }
+    return 1;
+}
+
+static int npc_is_villager(ACTOR* a) {
+    return ITEM_NAME_GET_TYPE(a->npc_id) == NAME_TYPE_NPC || ((NPC_ACTOR*)a)->npc_info.animal != NULL;
+}
+
+/* Stable key of an NPC actor (villagers by their resident id, so the live
+ * actor and the resident entry share it). */
+static u32 npc_key(ACTOR* a) {
+    NPC_ACTOR* n = (NPC_ACTOR*)a;
+
+    if (npc_is_villager(a)) {
+        return TRK_KEY(TRK_K_VILLAGER, n->npc_info.animal != NULL ? n->npc_info.animal->id.npc_id : a->npc_id);
+    }
+    return TRK_KEY(TRK_K_SPECIAL, (((u32)(u16)a->id & 0xFFFu) << 16) | a->npc_id);
+}
+
+/* The listable NPC actor with tracker key `key` right now, or NULL. */
+static ACTOR* npc_actor_for_key(const PCAFrame* f, u32 key) {
+    GAME_PLAY* play = (GAME_PLAY*)f->play;
+    u32 kind = key >> 28;
+    int guard = 0;
+
+    if (play == NULL || f->player == NULL || (kind != TRK_K_VILLAGER && kind != TRK_K_SPECIAL)) {
+        return NULL;
+    }
+    for (ACTOR* a = play->actor_info.list[ACTOR_PART_NPC].actor; a && guard < TRK_ACTOR_GUARD;
+         a = a->next_actor, guard++) {
+        if (npc_listable(a) && npc_key(a) == key) {
+            return a;
+        }
+    }
+    return NULL;
+}
+
+static void scan_npcs(GAME_PLAY* play) {
+    int guard = 0;
+
+    for (ACTOR* a = play->actor_info.list[ACTOR_PART_NPC].actor; a && guard < TRK_ACTOR_GUARD;
+         a = a->next_actor, guard++) {
+        char name[TRK_NAME];
+        int ux, uz;
+        u32 key;
+        TrkObj* o;
+
+        if (!npc_listable(a)) {
+            continue;
+        }
+        key = npc_key(a);
+        if (find_obj_key(key)) {
+            continue;
+        }
+        npc_name_actor_cached(a, name, sizeof(name));
+        if (!name[0]) {
+            continue;
+        }
+        ux = w2u(a->world.position.x);
+        uz = w2u(a->world.position.z);
+        o = add_obj(key, npc_is_villager(a) ? PCA_CAT_VILLAGER : PCA_CAT_SPECIAL_NPC, ux, uz, ux, uz, 1, name);
+        if (o) {
+            o->oflags |= TRK_OF_LIVE;
+        }
+    }
+}
+
+static void scan_insects(GAME_PLAY* play) {
+    ACTOR* c = Actor_info_name_search(&play->actor_info, mAc_PROFILE_INSECT, ACTOR_PART_CONTROL);
+    aINS_CTRL_ACTOR* ctrl;
+
+    if (!c || c->ct_proc != NULL || c->mv_proc == NULL) {
+        return;
+    }
+    ctrl = (aINS_CTRL_ACTOR*)c;
+    for (int i = 0; i < aINS_ACTOR_NUM; i++) {
+        aINS_INSECT_ACTOR* ins = &ctrl->insect_actor[i];
+        ACTOR* ia = &ins->tools_actor.actor_class;
+        char name[TRK_NAME];
+        u16 item = ins->item;
+        int ux, uz;
+
+        if (ins->exist_flag != TRUE) {
+            continue;
+        }
+        if (!g_pc_settings.access_spoilers &&
+            ((ins->type == aINS_INSECT_TYPE_PILL_BUG && ins->action == TRK_DANGO_HIDE) ||
+             ((ins->type == aINS_INSECT_TYPE_BAGWORM || ins->type == aINS_INSECT_TYPE_SPIDER) &&
+              ins->action == TRK_MINO_HIDE))) {
+            continue; /* under a rock / inside a tree: nobody can see it yet */
+        }
+        if (item == EMPTY_NO && ins->type >= 0 && ins->type < aINS_INSECT_TYPE_NUM) {
+            item = (u16)(ITM_INSECT_START + ins->type);
+        }
+        name[0] = '\0';
+        if (item != EMPTY_NO) {
+            pca_text_item_name(name, sizeof(name), item);
+        }
+        if (!name[0]) {
+            snprintf(name, sizeof(name), "Bug");
+        }
+        ux = w2u(ia->world.position.x);
+        uz = w2u(ia->world.position.z);
+        add_obj(TRK_KEY(TRK_K_BUG, ((u32)i << 8) | ((u32)ins->type & 0xFFu)), PCA_CAT_BUG, ux, uz, ux, uz, 1, name);
+    }
+}
+
+static const char* fish_size_word(int size) {
+    switch (size) {
+        case aGYO_SIZE_XXS: return "Tiny";
+        case aGYO_SIZE_XS: return "Very small";
+        case aGYO_SIZE_S: return "Small";
+        case aGYO_SIZE_M: return "Medium";
+        case aGYO_SIZE_L: return "Large";
+        case aGYO_SIZE_XL: return "Very large";
+        case aGYO_SIZE_XXL: return "Huge";
+        case aGYO_SIZE_WHALE: return "Enormous";
+        default: return "";
+    }
+}
+
+static void scan_fish(GAME_PLAY* play) {
+    ACTOR* c = Actor_info_name_search(&play->actor_info, mAc_PROFILE_GYOEI, ACTOR_PART_CONTROL);
+    GYOEI_ACTOR* g;
+
+    if (!c || c->ct_proc != NULL || c->mv_proc == NULL) {
+        return;
+    }
+    g = (GYOEI_ACTOR*)c;
+    for (int i = 0; i < aGYO_MAX_GYOEI; i++) {
+        aGYO_CTRL_ACTOR* fc = &g->ctrl[i];
+        ACTOR* fa = &fc->tools_class.actor_class;
+        const char* sw;
+        char name[TRK_NAME];
+        int ux, uz;
+
+        if (fc->exist != TRUE) {
+            continue;
+        }
+        sw = fish_size_word(fc->size_type);
+        if (sw[0]) {
+            snprintf(name, sizeof(name), "%s fish shadow", sw);
+        } else {
+            snprintf(name, sizeof(name), "Fish shadow");
+        }
+        ux = w2u(fa->world.position.x);
+        uz = w2u(fa->world.position.z);
+        add_obj(TRK_KEY(TRK_K_FISH, ((u32)i << 8) | ((u32)fc->size_type & 0xFFu)), PCA_CAT_FISH, ux, uz, ux, uz, 1,
+                name);
+    }
+}
+
+/* Ants, house cockroaches, bee swarms and snowmen are BG actors. */
+static void scan_bg_actors(GAME_PLAY* play) {
+    int guard = 0, n_ant = 0, n_goki = 0, n_bee = 0, n_ball = 0;
+
+    for (ACTOR* a = play->actor_info.list[ACTOR_PART_BG].actor; a && guard < TRK_ACTOR_GUARD;
+         a = a->next_actor, guard++) {
+        char name[TRK_NAME];
+        int ux, uz;
+
+        if (a->ct_proc != NULL || a->mv_proc == NULL) {
+            continue;
+        }
+        ux = w2u(a->world.position.x);
+        uz = w2u(a->world.position.z);
+        name[0] = '\0';
+        if (a->id == mAc_PROFILE_ANT) {
+            pca_text_item_name(name, sizeof(name), (u16)(ITM_INSECT_START + aINS_INSECT_TYPE_ANT));
+            add_obj(TRK_KEY(TRK_K_BUG, 0x10000u | (u32)n_ant++), PCA_CAT_BUG, ux, uz, ux, uz, 1, name[0] ? name : "Ant");
+        } else if (a->id == mAc_PROFILE_HOUSE_GOKI) {
+            pca_text_item_name(name, sizeof(name), (u16)(ITM_INSECT_START + aINS_INSECT_TYPE_COCKROACH));
+            add_obj(TRK_KEY(TRK_K_BUG, 0x20000u | (u32)n_goki++), PCA_CAT_BUG, ux, uz, ux, uz, 1,
+                    name[0] ? name : "Cockroach");
+        } else if (a->id == mAc_PROFILE_BEE) {
+            add_obj(TRK_KEY(TRK_K_DANGER, (u32)n_bee++), PCA_CAT_DANGER, ux, uz, ux, uz, 1, "Bee swarm");
+        } else if (a->id == mAc_PROFILE_PSNOWMAN) {
+            add_obj(TRK_KEY(TRK_K_PROP, TRK_UNIT_KEY(ux, uz)), PCA_CAT_SIGN, ux, uz, ux, uz, 1, "Snowman");
+        } else if (a->id == mAc_PROFILE_SNOWMAN) {
+            add_obj(TRK_KEY(TRK_K_PROP, 0x1000000u | (u32)n_ball++), PCA_CAT_SIGN, ux, uz, ux, uz, 1, "Snowball");
+        }
+    }
+}
+
+static void scan_balloon(GAME_PLAY* play) {
+    ACTOR* a = Actor_info_name_search(&play->actor_info, mAc_PROFILE_FUUSEN, ACTOR_PART_CONTROL);
+    int ux, uz;
+
+    if (!a || a->ct_proc != NULL || a->mv_proc == NULL) {
+        return;
+    }
+    ux = w2u(a->world.position.x);
+    uz = w2u(a->world.position.z);
+    add_obj(TRK_KEY(TRK_K_POI, 0x200), PCA_CAT_POI, ux, uz, ux, uz, 1, "Balloon present");
+}
+
+/* Where an out-of-sight resident is, from the NPC schedule (what V says).
+ * Animal_c.is_home lags: a FIELD villager stays "home" until the player comes
+ * near and they walk out, and the house is empty inside. */
+enum {
+    TRK_RES_HOUSE = 0,  /* no schedule: point at the house, the door hint tells */
+    TRK_RES_HOME,       /* IN_HOUSE and home */
+    TRK_RES_GOING_HOME, /* IN_HOUSE, not in yet */
+    TRK_RES_ASLEEP,     /* SLEEP */
+    TRK_RES_NEAR_HOME,  /* FIELD: outside in the home acre */
+    TRK_RES_OUT,        /* elsewhere, last placed in a known acre */
+    TRK_RES_LOST,       /* elsewhere, no idea where */
+};
+
+/* Last position the game keeps for villager idx (npclist[idx].position: set
+ * on save and by the set-NPC manager for walks off screen), as a town unit. */
+static int resident_last_unit(int idx, int* ux, int* uz) {
+    const mNpc_NpcList_c* l = Common_GetPointer(npclist[idx]);
+    int x, z;
+
+    if (l->name != Save_Get(animals[idx]).id.npc_id || !(l->position.x > 0.0f && l->position.z > 0.0f)) {
+        return 0;
+    }
+    x = w2u(l->position.x);
+    z = w2u(l->position.z);
+    if ((x >> 4) < 1 || (x >> 4) > FG_BLOCK_X_NUM || (z >> 4) < 1 || (z >> 4) > FG_BLOCK_Z_NUM) {
+        return 0;
+    }
+    *ux = x;
+    *uz = z;
+    return 1;
+}
+
+/* Residents who are not on screen. At home / asleep / heading home point at
+ * the front door (the arrival hint says whether it opens); out points at
+ * their probable spot and the walk switches to them once they appear. */
+static void scan_residents(const PCAFrame* f) {
+    if (f->indoors || f->scene != SCENE_FG) {
+        return;
+    }
+    for (int i = 0; i < ANIMAL_NUM_MAX; i++) {
+        Animal_c* a = Save_GetPointer(animals[i]);
+        Anmhome_c* h = &a->home_info;
+        u16 id = a->id.npc_id;
+        mNPS_schedule_c* sched;
+        char who[32], name[TRK_NAME], acre[16];
+        int hx, hz, px, pz, kind, known;
+        TrkObj* o;
+
+        if (ITEM_NAME_GET_TYPE(id) != NAME_TYPE_NPC) {
+            continue;
+        }
+        if (h->block_x < 1 || h->block_x > FG_BLOCK_X_NUM || h->block_z < 1 || h->block_z > FG_BLOCK_Z_NUM) {
+            continue;
+        }
+        if (find_obj_key(TRK_KEY(TRK_K_VILLAGER, id))) {
+            continue; /* visible right now */
+        }
+        npc_name_id_cached(id, who, sizeof(who));
+        if (!who[0]) {
+            continue;
+        }
+        /* home_info.ut_z is the front row of the 3x3 house: the door recess,
+         * one south of the anchor */
+        hx = h->block_x * UT_X_NUM + h->ut_x;
+        hz = h->block_z * UT_Z_NUM + h->ut_z;
+        px = hx;
+        pz = hz;
+        known = resident_last_unit(i, &px, &pz);
+        sched = mNPS_get_schedule_area(&a->id);
+        if (sched == NULL) {
+            kind = TRK_RES_HOUSE;
+        } else {
+            switch (sched->current_type) {
+                case mNPS_SCHED_SLEEP:
+                    kind = TRK_RES_ASLEEP;
+                    break;
+                case mNPS_SCHED_IN_HOUSE:
+                    kind = a->is_home ? TRK_RES_HOME : TRK_RES_GOING_HOME;
+                    break;
+                case mNPS_SCHED_FIELD:
+                    kind = TRK_RES_NEAR_HOME;
+                    if (!known || (px >> 4) != h->block_x || (pz >> 4) != h->block_z) {
+                        px = hx; /* the schedule keeps them in the home acre */
+                        pz = hz;
+                    }
+                    if (px == hx && pz == hz && pca_world_unit_walkable(hx, hz + 1)) {
+                        pz = hz + 1; /* in front of the door, not in its recess (they walk out there) */
+                    }
+                    break;
+                default:
+                    kind = (known && (px != hx || pz != hz)) ? TRK_RES_OUT : TRK_RES_LOST;
+                    break;
+            }
+        }
+        acre[0] = '\0';
+        if (kind == TRK_RES_NEAR_HOME) {
+            pca_world_acre_label(h->block_x, h->block_z, acre, sizeof(acre));
+        } else {
+            pca_world_acre_label(px >> 4, pz >> 4, acre, sizeof(acre));
+        }
+        switch (kind) {
+            case TRK_RES_HOME: snprintf(name, sizeof(name), "%s, at home", who); break;
+            case TRK_RES_GOING_HOME: snprintf(name, sizeof(name), "%s, heading home", who); break;
+            case TRK_RES_ASLEEP: snprintf(name, sizeof(name), "%s, asleep at home", who); break;
+            case TRK_RES_NEAR_HOME: snprintf(name, sizeof(name), "%s, out near home, acre %s", who, acre); break;
+            case TRK_RES_OUT: snprintf(name, sizeof(name), "%s, out, probably in acre %s", who, acre); break;
+            case TRK_RES_LOST: snprintf(name, sizeof(name), "%s, out somewhere in town", who); break;
+            default: snprintf(name, sizeof(name), "%s's house", who); break;
+        }
+        if (kind == TRK_RES_NEAR_HOME || kind == TRK_RES_OUT) {
+            /* no door approach: an out villager's house is locked or empty */
+            o = add_obj(TRK_KEY(TRK_K_VILLAGER, id), PCA_CAT_VILLAGER, px, pz, px, pz,
+                        !pca_world_unit_walkable(px, pz), name);
+            if (o) {
+                o->oflags |= TRK_OF_OUT | (kind == TRK_RES_NEAR_HOME ? TRK_OF_NEAR_HOME : 0);
+                o->anm = (u8)(i + 1);
+            }
+            continue;
+        }
+        o = add_obj(TRK_KEY(TRK_K_VILLAGER, id), PCA_CAT_VILLAGER, hx, hz, hx, hz - 1, 1, name);
+        if (o) {
+            ap_set_npc_house(&o->ap, hx, hz - 1, i);
+            o->anm = (u8)(i + 1);
+            if (kind == TRK_RES_LOST) {
+                o->oflags |= TRK_OF_OUT | TRK_OF_LOST;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Museum exhibits (gaps G4): drawn from static tables, not the FG layer     */
+/* ------------------------------------------------------------------------- */
+
+/* aMP_art_data_table units (src/actor/ac_museum_picture.c:69-83). */
+static const u8 s_art_units[mMmd_ART_NUM][2] = {
+    { 7, 1 },  { 1, 9 },  { 11, 5 }, { 9, 1 },  { 5, 9 },  { 3, 1 },  { 3, 9 },  { 1, 5 },
+    { 3, 5 },  { 11, 9 }, { 11, 1 }, { 13, 5 }, { 13, 9 }, { 9, 5 },  { 5, 1 },
+};
+/* kanban_pos of the aquarium (ac_museum_fish.c:654) and insect room (ac_museum_insect.c:734). */
+static const s16 s_fish_signs[5][2] = { { 260, 300 }, { 460, 300 }, { 260, 540 }, { 460, 540 }, { 500, 60 } };
+static const s16 s_insect_signs[6][2] = { { 140, 60 }, { 420, 60 }, { 220, 300 },
+                                          { 380, 300 }, { 180, 540 }, { 340, 540 } };
+
+/* The unit an exhibit is read from facing north: the painting's wall unit
+ * (x + 1, z), or the unit north of an info sign's standing spot. The world
+ * module names these units, so the FG scan skips them (no duplicates). */
+static int museum_exhibit_unit(int scene, int ux, int uz) {
+    switch (scene) {
+        case SCENE_MUSEUM_ROOM_PAINTING:
+            for (int i = 0; i < mMmd_ART_NUM; i++) {
+                if (ux == s_art_units[i][0] + 1 && uz == s_art_units[i][1]) {
+                    return 1;
+                }
+            }
+            return 0;
+        case SCENE_MUSEUM_ROOM_FISH:
+            for (int i = 0; i < 5; i++) {
+                if (ux == w2u(s_fish_signs[i][0]) && uz == w2u(s_fish_signs[i][1]) - 1) {
+                    return 1;
+                }
+            }
+            return 0;
+        case SCENE_MUSEUM_ROOM_INSECT:
+            for (int i = 0; i < 6; i++) {
+                if (ux == w2u(s_insect_signs[i][0]) && uz == w2u(s_insect_signs[i][1]) - 1) {
+                    return 1;
+                }
+            }
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+/* Exhibit name as the F key says it (world), else `fallback`. */
+static void museum_name(int ux, int uz, const char* fallback, char* out, int size) {
+    out[0] = '\0';
+    if (pca_world_describe_unit(ux, uz, out, size) != PCA_CAT_SIGN || !out[0]) {
+        snprintf(out, size, "%s", fallback);
+    }
+}
+
+/* Info signs: A works within 20 units on both axes, facing within 67.5
+ * degrees of north. Walk onto the sign's standing unit, then face north; the
+ * entry points at the unit faced from there. The approach's window stays
+ * inside the 45-degree north sector so F reads the same unit the hint is
+ * about. */
+static void add_museum_signs(const s16 (*pos)[2], int n, const char* what) {
+    char name[TRK_NAME], fb[TRK_NAME];
+
+    for (int i = 0; i < n; i++) {
+        int ux = w2u(pos[i][0]), uz = w2u(pos[i][1]);
+        TrkObj* o;
+
+        snprintf(fb, sizeof(fb), "%s %d", what, i + 1);
+        museum_name(ux, uz - 1, fb, name, sizeof(name));
+        o = add_obj(TRK_KEY(TRK_K_POI, 0x300u + (u32)i), PCA_CAT_SIGN, ux, uz - 1, ux, uz, 0, name);
+        if (o) {
+            memset(&o->ap, 0, sizeof(o->ap));
+            o->ap.mode = TRK_AP_BOX;
+            o->ap.flags = TRK_APF_NEED_A | TRK_APF_READ;
+            o->ap.rad = 18;
+            o->ap.yaw = 0x8000;
+            o->ap.win = 0x1800;
+            o->ap.px = pos[i][0];
+            o->ap.pz = pos[i][1];
+        }
+    }
+}
+
+static void scan_museum(const PCAFrame* f) {
+    char name[TRK_NAME];
+
+    switch (f->scene) {
+        case SCENE_MUSEUM_ROOM_PAINTING:
+            /* aMP_CheckTalkAbleDist: within 33 of (x*40+60, z*40+40), facing
+             * north within 22.5 degrees: stand on (x+1, z+1); the entry
+             * points at the wall unit (x+1, z). Empty frames keep a number
+             * (the world calls them all "Empty painting frame"). */
+            for (int i = 0; i < mMmd_ART_NUM; i++) {
+                int x = s_art_units[i][0], z = s_art_units[i][1];
+                TrkObj* o;
+
+                name[0] = '\0';
+                if (mMmd_IS_DONATED(mMmd_ArtInfo(i))) {
+                    pca_text_item_name(name, sizeof(name), (u16)(FTR_START(FTR_SUM_ART01) + FTR_NO_2_IDX(i)));
+                }
+                if (!name[0]) {
+                    snprintf(name, sizeof(name), "Empty frame %d", i + 1);
+                }
+                /* exhibits are under Signs in every museum room */
+                o = add_obj(TRK_KEY(TRK_K_POI, 0x300u + (u32)i), PCA_CAT_SIGN, x + 1, z, x + 1, z + 1, 0, name);
+                if (o) {
+                    ap_set_door(&o->ap, x * 40.0f + 60.0f, z * 40.0f + 40.0f, 0x8000, 0x0C00, 32,
+                                TRK_APF_NEED_A | TRK_APF_READ);
+                }
+            }
+            break;
+        case SCENE_MUSEUM_ROOM_FISH:
+            add_museum_signs(s_fish_signs, 5, "Fish tank sign");
+            break;
+        case SCENE_MUSEUM_ROOM_INSECT:
+            add_museum_signs(s_insect_signs, 6, "Insect display sign");
+            break;
+        default:
+            break;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Markers: storage                                                          */
+/* ------------------------------------------------------------------------- */
+
+static void marks_load(void) {
+    FILE* fp = fopen(TRK_MARKS_FILE, "r");
+    char line[256];
+
+    s_nmarks = 0;
+    if (!fp) {
+        return;
+    }
+    while (fgets(line, sizeof(line), fp) && s_nmarks < TRK_MARK_MAX) {
+        char* fld[8];
+        int nf = 0;
+        char* p = line;
+        TrkMark* m;
+
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') {
+            continue;
+        }
+        p[strcspn(p, "\r\n")] = '\0';
+        fld[nf++] = p;
+        for (; *p && nf < 8; p++) {
+            if (*p == '|') {
+                *p = '\0';
+                fld[nf++] = p + 1;
+            }
+        }
+        if (nf != 8) {
+            continue;
+        }
+        m = &s_marks[s_nmarks];
+        snprintf(m->town, sizeof(m->town), "%s", fld[0]);
+        m->land_id = (u16)strtoul(fld[1], NULL, 10);
+        m->player = (s16)atoi(fld[2]);
+        m->scene = (s16)atoi(fld[3]);
+        m->field = (u16)strtoul(fld[4], NULL, 10);
+        m->slot = (s16)atoi(fld[5]);
+        m->ux = (s16)atoi(fld[6]);
+        m->uz = (s16)atoi(fld[7]);
+        if (m->slot < 0 || m->slot >= TRK_MARK_SLOTS) {
+            continue;
+        }
+        s_nmarks++;
+    }
+    fclose(fp);
+    pca_log("TRACK loaded %d markers", s_nmarks);
+}
+
+static void marks_save(void) {
+    FILE* fp = fopen(TRK_MARKS_FILE, "w");
+
+    if (!fp) {
+        pca_log("TRACK cannot write %s", TRK_MARKS_FILE);
+        return;
+    }
+    fprintf(fp, "# town|land_id|player|scene|field|slot|ux|uz\n");
+    for (int i = 0; i < s_nmarks; i++) {
+        const TrkMark* m = &s_marks[i];
+        fprintf(fp, "%s|%u|%d|%d|%u|%d|%d|%d\n", m->town, (unsigned)m->land_id, m->player, m->scene,
+                (unsigned)m->field, m->slot, m->ux, m->uz);
+    }
+    fclose(fp);
+}
+
+/* Identifies the current place: town + player + scene (+ field id, which
+ * tells player rooms of the same size apart). */
+static void place_refresh(const PCAFrame* f) {
+    if (s_place.valid && s_place.scene == f->scene) {
+        return;
+    }
+    s_place.town[0] = '\0';
+    pca_text_town_name(s_place.town, sizeof(s_place.town));
+    if (!s_place.town[0]) {
+        snprintf(s_place.town, sizeof(s_place.town), "Town");
+    }
+    sanitize_field(s_place.town);
+    s_place.land_id = Save_Get(land_info).id;
+    s_place.player = Common_Get(player_no);
+    s_place.scene = f->scene;
+    s_place.field = mFI_GetFieldId();
+    s_place.valid = 1;
+}
+
+static int mark_find(int slot) {
+    if (!s_place.valid) {
+        return -1;
+    }
+    for (int i = 0; i < s_nmarks; i++) {
+        const TrkMark* m = &s_marks[i];
+        if (m->slot == slot && m->scene == s_place.scene && m->player == s_place.player &&
+            m->land_id == s_place.land_id && m->field == s_place.field && strcmp(m->town, s_place.town) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void scan_markers(void) {
+    char name[24];
+
+    for (int slot = 0; slot < TRK_MARK_SLOTS; slot++) {
+        int i = mark_find(slot);
+        if (i < 0) {
+            continue;
+        }
+        snprintf(name, sizeof(name), "Marker %d", slot + 1);
+        add_obj(TRK_KEY(TRK_K_MARK, slot), PCA_CAT_MARK, s_marks[i].ux, s_marks[i].uz, s_marks[i].ux, s_marks[i].uz,
+                0, name);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Scan, distances, sorting                                                  */
+/* ------------------------------------------------------------------------- */
+
+static int cmp_idx_near(const void* pa, const void* pb) {
+    const TrkObj* a = &s_obj[*(const u16*)pa];
+    const TrkObj* b = &s_obj[*(const u16*)pb];
+    return a->sortd - b->sortd;
+}
+
+static int cmp_obj(const void* pa, const void* pb) {
+    const TrkObj* a = (const TrkObj*)pa;
+    const TrkObj* b = (const TrkObj*)pb;
+    int ra = s_cat_rank[(int)a->cat], rb = s_cat_rank[(int)b->cat], c;
+
+    if (ra != rb) {
+        return ra - rb;
+    }
+    if (s_sort_alpha) {
+        c = SDL_strcasecmp(a->name, b->name);
+        if (c) {
+            return c;
+        }
+    }
+    if (a->sortd != b->sortd) {
+        return a->sortd - b->sortd;
+    }
+    if (!s_sort_alpha) {
+        c = SDL_strcasecmp(a->name, b->name);
+        if (c) {
+            return c;
+        }
+    }
+    return (a->key > b->key) - (a->key < b->key);
+}
+
+/* Drops a door / exit nobody can walk to when a reachable door with the same
+ * name is listed (the museum hall's exit spans two units rows apart). */
+static void prune_door_twins(void) {
+    int n = 0;
+
+    for (int i = 0; i < s_nobj; i++) {
+        const TrkObj* o = &s_obj[i];
+        int drop = 0;
+
+        if ((o->key >> 28) == TRK_K_DOOR && o->dist == -1) {
+            for (int j = 0; j < s_nobj; j++) {
+                const TrkObj* t = &s_obj[j];
+                if (j != i && (t->key >> 28) == TRK_K_DOOR && t->dist >= 0 && strcmp(t->name, o->name) == 0) {
+                    drop = 1;
+                    break;
+                }
+            }
+        }
+        if (drop) {
+            static u32 s_logged = 0;
+            if (s_logged != o->key) {
+                s_logged = o->key;
+                pca_log("TRACK dropped unreachable twin %s (%d,%d)", o->name, o->ux, o->uz);
+            }
+            continue;
+        }
+        if (n != i) {
+            s_obj[n] = s_obj[i];
+        }
+        n++;
+    }
+    s_nobj = n;
+}
+
+/* Walking distances (nearest first, within a time budget), then sort. */
+static void finish_scan(const PCAFrame* f) {
+    Uint32 start;
+    int changed = 0;
+
+    for (int i = 0; i < s_nobj; i++) {
+        s_obj[i].sortd = (s16)euclid_tenths(f, s_obj[i].ux, s_obj[i].uz);
+        s_obj[i].dist = -2;
+        s_idx[i] = (u16)i;
+    }
+    if (f->player) {
+        qsort(s_idx, s_nobj, sizeof(s_idx[0]), cmp_idx_near);
+        start = SDL_GetTicks();
+        for (int k = 0; k < s_nobj; k++) {
+            TrkObj* o = &s_obj[s_idx[k]];
+            if ((k & 31) == 31 && SDL_GetTicks() - start > TRK_PATH_BUDGET_MS) {
+                break;
+            }
+            o->dist = (s16)obj_path_dist(o);
+            if (o->dist >= 0) {
+                o->sortd = (s16)(o->dist > 3200 ? 32000 : o->dist * 10);
+            } else if (o->dist == -1) {
+                /* unreachable on foot (the island, behind water): list it after
+                 * everything the player can walk to */
+                o->sortd = 32700;
+            }
+        }
+        prune_door_twins();
+    }
+    qsort(s_obj, s_nobj, sizeof(s_obj[0]), cmp_obj);
+
+    /* drop exact duplicates (the same object found by two scans): equal keys
+     * in the same category sort next to each other */
+    {
+        int w = 0;
+        for (int r = 0; r < s_nobj; r++) {
+            if (w > 0 && s_obj[r].key == s_obj[w - 1].key && s_obj[r].cat == s_obj[w - 1].cat) {
+                continue;
+            }
+            if (w != r) {
+                s_obj[w] = s_obj[r];
+            }
+            w++;
+        }
+        static int s_last_dropped = 0;
+        if (s_nobj - w != s_last_dropped) {
+            s_last_dropped = s_nobj - w;
+            pca_log("TRACK dropping %d duplicate entries", s_last_dropped);
+        }
+        s_nobj = w;
+    }
+
+    memset(s_cat_first, 0, sizeof(s_cat_first));
+    memset(s_cat_count, 0, sizeof(s_cat_count));
+    for (int i = 0; i < s_nobj; i++) {
+        int c = s_obj[i].cat;
+        if (s_cat_count[c] == 0) {
+            s_cat_first[c] = i;
+        }
+        s_cat_count[c]++;
+    }
+    for (int c = 0; c < PCA_CAT_COUNT; c++) {
+        if (s_cat_count[c] != s_log_count[c]) {
+            changed = 1;
+            s_log_count[c] = s_cat_count[c];
+        }
+    }
+    if (changed && g_pca_log_enabled) {
+        char buf[512];
+        int n = snprintf(buf, sizeof(buf), "TRACK scan scene=%d n=%d:", f->scene, s_nobj);
+        for (int r = 0; r < TRK_NUM_ORDER && n > 0 && n < (int)sizeof(buf) - 32; r++) {
+            int c = s_cat_order[r];
+            if (s_cat_count[c]) {
+                n += snprintf(buf + n, sizeof(buf) - n, " %s=%d", s_cat_fallback[c], s_cat_count[c]);
+            }
+        }
+        pca_log("%s", buf);
+    }
+    s_valid = 1;
+}
+
+/* When the intro's house choice starts, select the nearest free house (any
+ * house when none is free) in "Buildings and doors", so Home and End answer
+ * about it at once. Silent: the scenes module is explaining the choice. */
+static void intro_preselect(void) {
+    TrkObj* best = NULL;
+    int best_free = 0;
+
+    for (int i = 0; i < s_nstruct; i++) {
+        const TrkStruct* s = &s_struct[i];
+        TrkObj* o;
+        int fr;
+
+        if (s->sid < HOUSE0 || s->sid > HOUSE3) {
+            continue;
+        }
+        o = find_obj_cat_key(PCA_CAT_BUILDING, TRK_KEY(TRK_K_BUILDING, TRK_UNIT_KEY(s->ax, s->az)));
+        if (o == NULL) {
+            continue;
+        }
+        fr = mPr_NullCheckPersonalID(&Save_GetPointer(homes[s->sid - HOUSE0])->ownerID) ? 1 : 0;
+        if (best == NULL || fr > best_free || (fr == best_free && o->sortd < best->sortd)) {
+            best = o;
+            best_free = fr;
+        }
+    }
+    if (best != NULL) {
+        set_sel(PCA_CAT_BUILDING, (int)(best - &s_obj[s_cat_first[PCA_CAT_BUILDING]]));
+        s_intro_presel = 1;
+        pca_log("TRACK intro: preselected %s", best->name);
+    }
+}
+
+static void scan(const PCAFrame* f) {
+    GAME_PLAY* play = (GAME_PLAY*)f->play;
+
+    s_last_scan = f->ticks;
+    s_dirty = 0;
+    s_nobj = 0;
+    s_nstruct = 0;
+    s_nwarp = 0;
+    cache_check_settings();
+    {
+        int intro = play != NULL && intro_choosing_house(f);
+        if (intro != s_intro_houses) {
+            pca_log("TRACK intro house choice %s", intro ? "started" : "ended");
+        }
+        s_intro_houses = intro;
+        if (!intro) {
+            s_intro_presel = 0;
+        }
+    }
+    if (play && f->player && mFI_CheckFieldData()) {
+        place_refresh(f);
+        scan_fg(f);
+        scan_structure_actors(play, f);
+        scan_poi_kinds(f);
+        scan_npcs(play);
+        scan_insects(play);
+        scan_fish(play);
+        scan_bg_actors(play);
+        scan_balloon(play);
+        scan_residents(f);
+        scan_museum(f);
+        scan_markers();
+    }
+    finish_scan(f);
+    if (s_intro_houses && !s_intro_presel) {
+        intro_preselect();
+    }
+}
+
+static void ensure_fresh(const PCAFrame* f) {
+    if (!s_valid || s_dirty || f->ticks - s_last_scan > TRK_FRESH_MS) {
+        scan(f);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Selection                                                                 */
+/* ------------------------------------------------------------------------- */
+
+/* Current object of the selected category; *lost = the remembered object is
+ * gone and a neighbour was substituted. */
+static TrkObj* current_obj(int* idx_out, int* lost) {
+    int cat = s_sel_cat, n, i;
+
+    *lost = 0;
+    *idx_out = 0;
+    if (!cat_valid(cat) || (n = s_cat_count[cat]) <= 0) {
+        return NULL;
+    }
+    /* the remembered position first: two entries can share a key, and the
+     * first match would pull Page Down back to the earlier one forever */
+    i = s_sel_idx[cat];
+    if (i >= 0 && i < n && s_obj[s_cat_first[cat] + i].key == s_sel_key[cat]) {
+        *idx_out = i;
+        return &s_obj[s_cat_first[cat] + i];
+    }
+    for (i = 0; i < n; i++) {
+        if (s_obj[s_cat_first[cat] + i].key == s_sel_key[cat]) {
+            s_sel_idx[cat] = i;
+            *idx_out = i;
+            return &s_obj[s_cat_first[cat] + i];
+        }
+    }
+    *lost = s_sel_key[cat] != 0;
+    i = s_sel_idx[cat];
+    if (i >= n) i = n - 1;
+    if (i < 0) i = 0;
+    *idx_out = i;
+    return &s_obj[s_cat_first[cat] + i];
+}
+
+static TrkObj* set_sel(int cat, int idx) {
+    TrkObj* o = &s_obj[s_cat_first[cat] + idx];
+
+    s_sel_cat = cat;
+    s_sel_idx[cat] = idx;
+    s_sel_key[cat] = o->key;
+    snprintf(s_sel_name[cat], sizeof(s_sel_name[cat]), "%s", o->name);
+    pca_log("TRACK select cat=%d idx=%d/%d key=%08X %s (%d,%d) dist=%d", cat, idx, s_cat_count[cat],
+            (unsigned)o->key, o->name, o->ux, o->uz, o->dist);
+    return o;
+}
+
+static void tb_start(u32 key, int cat, Uint32 now) {
+    s_tb_key = key;
+    s_tb_cat = cat;
+    s_tb_until = now + TRK_TB_SELECT_MS;
+    s_tb_next = now + 250;
+}
+
+/* Full description: name, offset, walking distance, acre (Home / C key). */
+static void describe_full(const PCAFrame* f, const TrkObj* o, int dist, char* out, int size) {
+    char off[96], steps[48], acre[40];
+
+    obj_offset_text(f, o, off, sizeof(off));
+    steps[0] = '\0';
+    if (o->ux != f->ux || o->uz != f->uz) {
+        steps_text(o, dist, steps, sizeof(steps)); /* the offset already says "here" */
+    }
+    acre[0] = '\0';
+    if (!f->indoors && pca_verbosity() >= 1 && ((o->ux >> 4) != f->bx || (o->uz >> 4) != f->bz) &&
+        strstr(o->name, " acre ") == NULL) { /* out-of-sight villagers already name their acre */
+        char lab[16];
+        lab[0] = '\0';
+        pca_world_acre_label(o->ux >> 4, o->uz >> 4, lab, sizeof(lab));
+        if (lab[0]) {
+            snprintf(acre, sizeof(acre), ", acre %s", lab);
+        }
+    }
+    snprintf(out, size, "%s, %s%s%s%s", o->name, off, steps[0] ? ", " : "", steps, acre);
+}
+
+static void set_context(const PCAFrame* f, const TrkObj* o, int idx) {
+    char full[256], ctx[320];
+    int cat = o->cat;
+
+    describe_full(f, o, o->dist, full, sizeof(full));
+    snprintf(ctx, sizeof(ctx), "%s. %s, %d of %d.", full, cat_name(cat), idx + 1, s_cat_count[cat]);
+    pca_set_context_text(ctx);
+}
+
+/* PgUp/PgDn style announcement: "Apple tree, 3 north, 2 east, 4 of 12". */
+static void speak_obj_short(const PCAFrame* f, const TrkObj* o, int idx) {
+    char off[96], buf[256];
+
+    obj_offset_text(f, o, off, sizeof(off));
+    if (pca_verbosity() == 0) {
+        snprintf(buf, sizeof(buf), "%s, %s", o->name, off);
+    } else {
+        snprintf(buf, sizeof(buf), "%s, %s, %d of %d", o->name, off, idx + 1, s_cat_count[(int)o->cat]);
+    }
+    pca_say(buf, PCA_F_INTERRUPT | PCA_F_USER);
+    set_context(f, o, idx);
+}
+
+static void say_nothing(void) {
+    pca_say("No objects found", PCA_F_INTERRUPT | PCA_F_USER);
+}
+
+static void change_category(const PCAFrame* f, int dir) {
+    int rank = cat_valid(s_sel_cat) ? s_cat_rank[s_sel_cat] : -1;
+    int wrapped = 0, cat = -1, idx, lost;
+    TrkObj* o;
+    char off[96], buf[256];
+
+    for (int step = 1; step <= TRK_NUM_ORDER; step++) {
+        int r;
+        if (rank < 0) {
+            r = dir > 0 ? step - 1 : TRK_NUM_ORDER - step;
+        } else {
+            r = rank + dir * step;
+            if (r >= TRK_NUM_ORDER) {
+                r -= TRK_NUM_ORDER;
+                wrapped = 1;
+            } else if (r < 0) {
+                r += TRK_NUM_ORDER;
+                wrapped = 1;
+            }
+        }
+        if (s_cat_count[(int)s_cat_order[r]] > 0) {
+            cat = s_cat_order[r];
+            break;
+        }
+    }
+    if (cat < 0) {
+        say_nothing();
+        return;
+    }
+    if (wrapped) {
+        pc_access_cue(PC_ACCESS_CUE_MENU_WRAP, 0.0f);
+    }
+    s_sel_cat = cat;
+    o = current_obj(&idx, &lost);
+    if (!o) {
+        say_nothing();
+        return;
+    }
+    if (lost) {
+        idx = 0; /* remembered object gone: start from the nearest */
+    }
+    o = set_sel(cat, idx);
+    if (pca_verbosity() == 0) {
+        snprintf(buf, sizeof(buf), "%s, %d", cat_name(cat), s_cat_count[cat]);
+    } else {
+        obj_offset_text(f, o, off, sizeof(off));
+        snprintf(buf, sizeof(buf), "%s, %d. %s, %s", cat_name(cat), s_cat_count[cat], o->name, off);
+    }
+    pca_say(buf, PCA_F_INTERRUPT | PCA_F_USER);
+    set_context(f, o, idx);
+    tb_start(o->key, o->cat, f->ticks);
+}
+
+static void move_object(const PCAFrame* f, int dir) {
+    int cat = s_sel_cat, idx, lost, n;
+    TrkObj* o;
+
+    if (!cat_valid(cat) || s_cat_count[cat] <= 0) {
+        change_category(f, dir);
+        return;
+    }
+    o = current_obj(&idx, &lost);
+    if (!o) {
+        say_nothing();
+        return;
+    }
+    n = s_cat_count[cat];
+    if (!(lost && dir > 0)) {
+        idx += dir; /* when the old object vanished, its neighbour already sits at idx */
+    }
+    if (idx >= n) {
+        idx = 0;
+        pc_access_cue(PC_ACCESS_CUE_MENU_WRAP, 0.0f);
+    } else if (idx < 0) {
+        idx = n - 1;
+        pc_access_cue(PC_ACCESS_CUE_MENU_WRAP, 0.0f);
+    }
+    o = set_sel(cat, idx);
+    speak_obj_short(f, o, idx);
+    tb_start(o->key, o->cat, f->ticks);
+}
+
+/* Resolves the selection for Home/End; announces a vanished object. */
+static TrkObj* selection_for_use(const PCAFrame* f, char* prefix, int psize, int* idx_out) {
+    int lost;
+    TrkObj* o;
+
+    prefix[0] = '\0';
+    if (!cat_valid(s_sel_cat) || s_cat_count[s_sel_cat] <= 0) {
+        /* nothing chosen yet: take the nearest object of the first non-empty category */
+        for (int r = 0; r < TRK_NUM_ORDER; r++) {
+            if (s_cat_count[(int)s_cat_order[r]] > 0) {
+                s_sel_cat = s_cat_order[r];
+                break;
+            }
+        }
+    }
+    o = current_obj(idx_out, &lost);
+    if (!o) {
+        return NULL;
+    }
+    if (lost && s_sel_name[s_sel_cat][0]) {
+        snprintf(prefix, psize, "%s gone. ", s_sel_name[s_sel_cat]);
+    }
+    return set_sel(s_sel_cat, *idx_out);
+}
+
+static void read_selected(const PCAFrame* f) {
+    char prefix[96], full[256], buf[384];
+    int idx, dist;
+    TrkObj* o = selection_for_use(f, prefix, sizeof(prefix), &idx);
+
+    if (!o) {
+        say_nothing();
+        return;
+    }
+    dist = obj_path_dist(o);
+    o->dist = (s16)dist;
+    describe_full(f, o, dist, full, sizeof(full));
+    snprintf(buf, sizeof(buf), "%s%s", prefix, full);
+    if (pca_verbosity() >= 2) {
+        size_t n = strlen(buf);
+        snprintf(buf + n, sizeof(buf) - n, ". %s %d of %d", cat_name(o->cat), idx + 1, s_cat_count[(int)o->cat]);
+    }
+    pca_say(buf, PCA_F_INTERRUPT | PCA_F_USER);
+    set_context(f, o, idx);
+    tb_start(o->key, o->cat, f->ticks);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Post-walk approach (stick pushes after an End walk arrived)               */
+/* ------------------------------------------------------------------------- */
+
+static s16 yaw_to(const PCAFrame* f, float tx, float tz) {
+    return (s16)(int)(atan2f(tx - f->px, tz - f->pz) * (32768.0f / TRK_PI));
+}
+
+/* Unit that item_in_front reads: 20 units ahead along the facing
+ * (Player_actor_check_forward). */
+static void probe_unit(const PCAFrame* f, int* ux, int* uz) {
+    float r = (float)f->yaw * (2.0f * TRK_PI / 65536.0f);
+    *ux = w2u(f->px + 20.0f * sinf(r));
+    *uz = w2u(f->pz + 20.0f * cosf(r));
+}
+
+/* Main-stick override that walks toward world yaw (camera compensated, as nav). */
+static void ap_stick(const PCAFrame* f, s16 yaw, int mag) {
+    s16 cam = (s16)0x8000;
+    s16 phi;
+    float r;
+    int x, y;
+
+    if (f->play) {
+        cam = ((GAME_PLAY*)f->play)->camera.direction.y;
+    }
+    phi = (s16)(yaw + 0x4000 - cam);
+    r = (float)phi * (2.0f * TRK_PI / 65536.0f);
+    x = (int)floorf(cosf(r) * (float)mag + 0.5f);
+    y = (int)floorf(sinf(r) * (float)mag + 0.5f);
+    pca_pad_set_stick(1, (s8)x, (s8)y);
+    s_ap.owned = 1;
+}
+
+static int ap_yaw_diff(const PCAFrame* f) {
+    return abs((s16)(f->yaw - (s16)s_ap.ap.yaw));
+}
+
+/* Is the player where the game's check for this target would pass? The
+ * margins keep the push aiming inside the game's limits; `exact` drops them
+ * (used when the push stalls: if A works from here, say so). */
+/* The spot part of a BOX / DOOR check (no facing): inside the box, or
+ * within the radius (player houses and your cottage: on the building side
+ * of the diagonal through the door), with `extra` units on the radius. */
+static int ap_spot_within(const PCAFrame* f, float extra, float diag) {
+    const TrkApproach* ap = &s_ap.ap;
+    float dx = f->px - ap->px, dz = f->pz - ap->pz;
+    float rad = (float)ap->rad + extra;
+
+    if (ap->mode == TRK_AP_BOX) {
+        return fabsf(dx) < rad && fabsf(dz) < rad;
+    }
+    if (((ap->flags & TRK_APF_DIAG_E) && dz + dx >= diag) || ((ap->flags & TRK_APF_DIAG_W) && dz - dx >= diag)) {
+        return 0;
+    }
+    return dx * dx + dz * dz < rad * rad;
+}
+
+static int ap_spot_ok(const PCAFrame* f, int exact) {
+    /* rad is the game's radius rounded down (sqrt(360) = 18.97 -> 18): +0.5
+     * stays inside it for every A door */
+    return ap_spot_within(f, exact ? 0.5f : 0.0f, exact ? 40.0f : 36.0f);
+}
+
+/* A spot plus a facing (walk onto it, then turn), not a probe target. */
+static int ap_spot_mode(const TrkApproach* ap) {
+    return ap->mode == TRK_AP_BOX || (ap->mode == TRK_AP_DOOR && !(ap->flags & TRK_APF_PROBE_UNIT));
+}
+
+/* Eight-way compass word for yaw (0 = south, 0x4000 = east, 0x8000 = north). */
+static const char* yaw_compass(u16 yaw) {
+    static const char* const names[8] = { "south", "south-east", "east", "north-east",
+                                          "north", "north-west", "west", "south-west" };
+    return names[((yaw + 0x1000) >> 13) & 7];
+}
+
+/* Compass word for a world direction (+dz = south). */
+static const char* dir_compass(float dx, float dz) {
+    return yaw_compass((u16)(int)(atan2f(dx, dz) * (32768.0f / TRK_PI)));
+}
+
+static int ap_in_position(const PCAFrame* f, int exact) {
+    const TrkApproach* ap = &s_ap.ap;
+    int win = ap->win + (exact ? 0x3F0 : 0); /* the game's windows are exclusive at win + 0x400 */
+    int ux, uz;
+
+    if (ap->win && ap_yaw_diff(f) > win) {
+        return 0;
+    }
+    switch (ap->mode) {
+        case TRK_AP_PROBE:
+            probe_unit(f, &ux, &uz);
+            return ux == w2u(ap->px) && uz == w2u(ap->pz);
+        case TRK_AP_BOX:
+            return ap_spot_ok(f, exact);
+        case TRK_AP_DOOR:
+            if (ap->flags & TRK_APF_PROBE_UNIT) {
+                probe_unit(f, &ux, &uz);
+                return ux == w2u(ap->px) && uz == w2u(ap->pz);
+            }
+            return ap_spot_ok(f, exact);
+        default:
+            return 1;
+    }
+}
+
+/* Gives the stick back. Nav's step mode holds a still stick this same frame
+ * whenever the player is free (it updates before the tracker); releasing it
+ * here would let a held movement key free-walk for a frame, so the still
+ * stick is kept then (nav keeps owning and later releases it). */
+static void ap_release_stick(void) {
+    const PCAFrame* f = &g_pca;
+
+    if (pca_nav_step_mode() && f->game_class == PCA_GAME_PLAY && !f->nes_active && f->player != NULL &&
+        f->player_free && f->main_index != mPlayer_INDEX_PUSH && f->main_index != mPlayer_INDEX_PULL) {
+        pca_pad_set_stick(1, 0, 0);
+    } else {
+        pca_pad_set_stick(0, 0, 0);
+    }
+}
+
+/* Villager house door, as aHUS_check_player / aHUS_odekake_check decide it
+ * when A is pressed (read-only mirror). */
+enum { TRK_DOOR_OPEN = 0, TRK_DOOR_OUT, TRK_DOOR_ASLEEP, TRK_DOOR_COMING };
+
+static int house_door_state(const PCAFrame* f, int idx, int* inside) {
+    GAME_PLAY* play = (GAME_PLAY*)f->play;
+    Animal_c* a = Save_GetPointer(animals[idx]);
+    mNPS_schedule_c* sched = mNPS_get_schedule_area(&a->id);
+    int type = sched != NULL ? sched->current_type : -1;
+    int arg3 = type;
+    mActor_name_t name = Common_Get(npclist[idx]).name;
+    ACTOR* npc;
+    int status, goal;
+
+    /* inside when they really stay in (a FIELD villager still "home" walks
+     * out as soon as the player comes near) */
+    *inside = a->is_home && (type == mNPS_SCHED_IN_HOUSE || type == mNPS_SCHED_SLEEP || type < 0);
+    if (mEv_CheckFirstJob() == TRUE || mEv_check_status(mEv_EVENT_HALLOWEEN, mEv_STATUS_ACTIVE)) {
+        arg3 = 0;
+    }
+    if (play == NULL) {
+        return TRK_DOOR_OPEN;
+    }
+    if (mEvNM_CheckJointEvent(name)) {
+        *inside = 0;
+        return TRK_DOOR_OUT;
+    }
+    npc = Actor_info_fgName_search(&play->actor_info, name, ACTOR_PART_NPC);
+    if (mNpc_CheckNpcExistBlock(idx, play->block_table.block_x, play->block_table.block_z) && npc != NULL) {
+        if (a->is_home) {
+            return arg3 == mNPS_SCHED_SLEEP ? TRK_DOOR_ASLEEP : TRK_DOOR_OPEN;
+        }
+        if (mNpcW_GetWalkInfoStatusGoalAnimalIdx(&status, &goal, idx) && status == mNpcW_INFO_STATUS_WALKING &&
+            goal == mNpcW_GOAL_MY_HOME) {
+            return TRK_DOOR_COMING;
+        }
+        return TRK_DOOR_OPEN; /* out nearby: the empty house opens */
+    }
+    if (a->is_home) {
+        return arg3 == mNPS_SCHED_SLEEP ? TRK_DOOR_ASLEEP : TRK_DOOR_OPEN;
+    }
+    return type == mNPS_SCHED_IN_HOUSE ? TRK_DOOR_COMING : TRK_DOOR_OUT;
+}
+
+/* The "Press Space" line once lined up (queued after nav's "Arrived"). */
+static void ap_hint(const TrkApproach* ap) {
+    u16 fl = ap->flags;
+
+    if ((fl & TRK_APF_HOUSE) && ap->anm >= 1 && ap->anm <= ANIMAL_NUM_MAX &&
+        ITEM_NAME_GET_TYPE(Save_Get(animals[ap->anm - 1]).id.npc_id) == NAME_TYPE_NPC) {
+        int idx = ap->anm - 1, inside = 0, st;
+        char who[32];
+
+        npc_name_id_cached(Save_Get(animals[idx]).id.npc_id, who, sizeof(who));
+        if (!who[0]) {
+            snprintf(who, sizeof(who), "The villager");
+        }
+        st = house_door_state(&g_pca, idx, &inside);
+        pca_log("TRACK house door: %s state=%d inside=%d", who, st, inside);
+        if (st == TRK_DOOR_ASLEEP) {
+            pca_sayf(0, "%s is asleep, the door is locked", who);
+        } else if (st == TRK_DOOR_OUT) {
+            pca_sayf(0, "%s is out, the door is locked", who);
+        } else if (st == TRK_DOOR_COMING) {
+            pca_sayf(0, "%s is on the way home, the door is locked", who);
+        } else if (inside) {
+            pca_say("Press Space to enter", 0);
+        } else {
+            pca_sayf(0, "Press Space to enter. %s is not home", who);
+        }
+        return;
+    }
+    if ((fl & TRK_APF_NOOK) && (fl & (TRK_APF_BUY | TRK_APF_RAFFLE)) && mEv_CheckFirstJob() == TRUE) {
+        /* the job's Tom Nook (SP_NPC_RCN_GUIDE2, ac_npc_ctrl.c_inc) runs no sale or raffle */
+        pca_say("Tom Nook won't sell to you during the part-time job", 0);
+        return;
+    }
+    pca_say((fl & TRK_APF_READ)     ? "Press Space to read"
+            : (fl & TRK_APF_BUY)    ? "Press Space to buy"
+            : (fl & TRK_APF_CLAIM)  ? "Press Space to claim it"
+            : (fl & TRK_APF_RAFFLE) ? "Press Space for the raffle"
+                                    : "Press Space to enter",
+            0);
+}
+
+static void ap_stop(int say_hint, const char* why) {
+    int need_a = (s_ap.ap.flags & TRK_APF_NEED_A) != 0;
+
+    if (s_ap.owned) {
+        ap_release_stick();
+        s_ap.owned = 0;
+    }
+    if (!s_ap.active) {
+        return;
+    }
+    s_ap.active = 0;
+    {
+        /* where it stopped, in tenths of a unit from the point, and the
+         * facing: the log can then be checked against the game's radius
+         * (the post office spot is close to its sqrt(360) = 18.97 limit) */
+        float ex = g_pca.px - s_ap.ap.px, ez = g_pca.pz - s_ap.ap.pz;
+        int tenths = (int)(sqrtf(ex * ex + ez * ez) * 10.0f);
+        pca_log("TRACK approach end: %s (d=%d.%d yaw=%04X)", why, tenths / 10, tenths % 10,
+                (unsigned)(u16)g_pca.yaw);
+    }
+    if (say_hint && need_a) {
+        ap_hint(&s_ap.ap);
+    } else if (say_hint && s_ap.ap.mode == TRK_AP_DOOR && !(s_ap.ap.flags & TRK_APF_PROBE_UNIT)) {
+        /* walk-in door: in range, yet the scene did not change (walking in
+         * ends the push through the fade or the door demo instead) */
+        pca_sayf(0, "Walk in facing %s", yaw_compass(s_ap.ap.yaw));
+    }
+}
+
+static void ap_start(const PCAFrame* f, const TrkApproach* ap) {
+    memset(&s_ap, 0, sizeof(s_ap));
+    s_ap.ap = *ap;
+    s_ap.active = 1;
+    s_ap.start = f->ticks;
+    s_ap.progress = f->ticks;
+    s_ap.best_d = 1e9f;
+    s_ap.best_yaw = 0x10000;
+    pca_log("TRACK approach mode=%d point=(%d,%d) yaw=%04X win=%04X rad=%d", ap->mode, ap->px, ap->pz, ap->yaw,
+            ap->win, ap->rad);
+}
+
+/* Last word for a spot door / reading box the push could not line up with
+ * exactly. Measured against the game's own check, so "Could not reach the
+ * door" only comes when neither A nor walking in can work from here; on or
+ * near the spot it says how to finish instead. */
+static void ap_verdict(const PCAFrame* f) {
+    const TrkApproach* ap = &s_ap.ap;
+    float dx = ap->px - f->px, dz = ap->pz - f->pz;
+    int need_a = (ap->flags & TRK_APF_NEED_A) != 0;
+    int read = (ap->flags & TRK_APF_READ) != 0;
+    const char* face = yaw_compass(ap->yaw);
+    char act[48], off[64];
+
+    if (ap_in_position(f, 1)) {
+        ap_stop(1, "stalled in range"); /* the game's own limits pass: A works from here */
+        return;
+    }
+    /* the rest of the job: "press Space facing north-east" / "walk in facing north" */
+    if (!need_a) {
+        snprintf(act, sizeof(act), "walk in facing %s", face);
+    } else if (!ap->win) {
+        snprintf(act, sizeof(act), "press Space%s", read ? " to read" : "");
+    } else {
+        snprintf(act, sizeof(act), "press Space facing %s%s", face, read ? " to read" : "");
+    }
+    /* on the spot: within the rounding of the game's radius (see
+     * TRK_AP_SPOT_EXTRA) */
+    if (ap_spot_within(f, TRK_AP_SPOT_EXTRA, 40.0f)) {
+        if (!ap->win || ap_yaw_diff(f) <= ap->win + 0x3F0) {
+            ap_stop(1, "stalled at the spot"); /* "Press Space to enter" / "Walk in facing ..." */
+        } else {
+            ap_stop(0, "at the spot, facing away");
+            pca_sayf(0, "Face %s, then %s", face,
+                     !need_a ? "walk in" : read ? "press Space to read" : "press Space to enter");
+        }
+        return;
+    }
+    if (dx * dx + dz * dz < ((float)ap->rad + 16.0f) * ((float)ap->rad + 16.0f)) {
+        const char* step = dir_compass(dx, dz);
+        const char* where = read ? "Almost in position" : "Almost at the door";
+        ap_stop(0, "stalled near");
+        pca_log("TRACK approach: near, step %s, face %s", step, face);
+        if (ap->win && strcmp(step, face) == 0) {
+            /* stepping that way also turns you to face it */
+            if (need_a) {
+                pca_sayf(0, "%s: step %s, then press Space%s", where, step, read ? " to read" : "");
+            } else {
+                pca_sayf(0, "%s: walk %s", where, step);
+            }
+        } else {
+            pca_sayf(0, "%s: step %s, then %s", where, step, act);
+        }
+        return;
+    }
+    ap_stop(0, "stalled far");
+    /* say where the spot is, so the player can finish by hand (a compass
+     * word when it is inside the player's own unit: "here" says nothing) */
+    if (w2u(ap->px) == f->ux && w2u(ap->pz) == f->uz) {
+        snprintf(off, sizeof(off), "it is %s", dir_compass(dx, dz));
+    } else {
+        offset_text(w2u(ap->px) - f->ux, w2u(ap->pz) - f->uz, off, sizeof(off));
+    }
+    pca_sayf(0, "%s, %s. Then %s", read ? "Could not get in position" : "Could not reach the door", off, act);
+}
+
+/* The push stopped making progress or ran out of time. */
+static void ap_stalled(const PCAFrame* f, float d, int yd) {
+    const TrkApproach* ap = &s_ap.ap;
+
+    if (ap_in_position(f, 1)) {
+        ap_stop(1, "stalled in range"); /* the game's own limits pass: A works from here */
+        return;
+    }
+    if (!ap_spot_mode(ap)) {
+        /* probe targets and villager door recesses */
+        float dx = f->px - ap->px, dz = f->pz - ap->pz;
+        float reach = (float)ap->rad + 16.0f;
+        if (ap->mode == TRK_AP_PROBE || dx * dx + dz * dz < reach * reach) {
+            ap_stop(1, "stalled near"); /* A may still work: say so for A targets */
+        } else {
+            char off[64];
+            ap_stop(0, "stalled far");
+            offset_text(w2u(ap->px) - f->ux, w2u(ap->pz) - f->uz, off, sizeof(off));
+            pca_sayf(0, "Could not reach the door, %s", off);
+        }
+        return;
+    }
+    if (!s_ap.face && !ap_spot_within(f, TRK_AP_SPOT_EXTRA, 40.0f) && s_ap.retry < TRK_AP_RETRIES) {
+        /* blocked on the straight line (a corner, the raised door step, a
+         * passer-by): push 45 degrees to one side, then the other. First
+         * toward the door's facing: you walk in from that side. Not once
+         * inside the game's radius: a slide could only lose that. */
+        int side = 1;
+        if (ap->win) {
+            side = (s16)((s16)ap->yaw - yaw_to(f, ap->px, ap->pz)) >= 0 ? 1 : -1;
+        }
+        s_ap.retry++;
+        s_ap.slide = (s_ap.retry == 1 ? side : -side) * TRK_AP_SLIDE;
+        s_ap.start = f->ticks;
+        s_ap.progress = f->ticks;
+        s_ap.best_d = d;
+        s_ap.slide_d = d;
+        s_ap.best_yaw = yd;
+        s_ap.turn_here = 0;
+        pca_log("TRACK approach retry %d: slide %d, %d from the point", s_ap.retry, s_ap.slide, (int)d);
+        return;
+    }
+    if (!s_ap.face && ap->win && ap_yaw_diff(f) > ap->win && ap_spot_within(f, TRK_AP_SPOT_EXTRA, 40.0f)) {
+        /* on the spot but facing away: turn in place, then decide */
+        s_ap.face = 1;
+        s_ap.slide = 0;
+        s_ap.start = f->ticks;
+        s_ap.progress = f->ticks;
+        s_ap.best_yaw = yd;
+        pca_log("TRACK approach: turning on the spot");
+        return;
+    }
+    ap_verdict(f);
+}
+
+/* One frame of the approach: push until in position, entered or stalled. */
+static void approach_update(const PCAFrame* f) {
+    const TrkApproach* ap = &s_ap.ap;
+    Uint32 limit = ap->mode == TRK_AP_DOOR ? TRK_AP_DOOR_MS : TRK_AP_SHORT_MS;
+    float tx, tz, d;
+    int yd, mag;
+    s16 yaw;
+
+    if (!s_ap.active) {
+        return;
+    }
+    if (pca_nav_active()) {
+        s_ap.active = 0; /* a new walk owns the stick now */
+        s_ap.owned = 0;
+        return;
+    }
+    if (f->fading || f->msg_open || f->menu_open) {
+        ap_stop(0, "entered or talking"); /* the game speaks from here */
+        return;
+    }
+    if (!f->player || !f->player_free || pca_pad_user_stick() || pca_pad_user_pressed()) {
+        ap_stop(0, "interrupted");
+        return;
+    }
+    if (ap_in_position(f, 0)) {
+        if (ap->mode == TRK_AP_DOOR && !(ap->flags & TRK_APF_NEED_A) &&
+            (Uint32)(f->ticks - s_ap.start) < limit) {
+            /* walk-in door: keep walking until the scene changes */
+        } else {
+            ap_stop(1, "in position");
+            return;
+        }
+    }
+
+    /* progress: toward the probe target / door point / box centre, or turning */
+    tx = ap->px;
+    tz = ap->pz;
+    d = sqrtf((tx - f->px) * (tx - f->px) + (tz - f->pz) * (tz - f->pz));
+    yd = ap->win ? ap_yaw_diff(f) : 0;
+    if (d < s_ap.best_d - 0.5f || yd < s_ap.best_yaw - 0x100) {
+        if (d < s_ap.best_d) s_ap.best_d = d;
+        if (yd < s_ap.best_yaw) s_ap.best_yaw = yd;
+        s_ap.progress = f->ticks;
+    }
+    if ((Uint32)(f->ticks - s_ap.start) > limit || (Uint32)(f->ticks - s_ap.progress) > TRK_AP_STALL_MS ||
+        (s_ap.slide && d > s_ap.slide_d + 8.0f)) {
+        /* (a slide carrying the player away from the point ends at once) */
+        ap_stalled(f, d, yd);
+        return;
+    }
+
+    mag = ap->mode == TRK_AP_DOOR ? 44 : ap->mode == TRK_AP_PROBE ? 30 : 22;
+    if (ap_spot_mode(ap)) {
+        /* a spot plus a facing: walk onto the spot from any side first (a
+         * door point north-west of the stop could never be reached with the
+         * push held inside a north-east window), then turn in place */
+        int in_area = ap_spot_ok(f, 0);
+        if (s_ap.face) {
+            /* on the spot (game's radius) but facing away: turn, then decide */
+            if (!ap->win || ap_yaw_diff(f) <= ap->win) {
+                ap_verdict(f);
+                return;
+            }
+            in_area = 1;
+        }
+        if (!in_area && ap_spot_ok(f, 1) &&
+            (s_ap.turn_here || (Uint32)(f->ticks - s_ap.progress) > TRK_AP_STALL_MS / 2)) {
+            in_area = 1; /* blocked just inside the game's own limit: turn here */
+            s_ap.turn_here = 1;
+        }
+        if (!in_area) {
+            ap_stick(f, (s16)(yaw_to(f, tx, tz) + s_ap.slide), mag);
+            return;
+        }
+        if (ap->win && ap_yaw_diff(f) > ap->win) {
+            /* stick more than 90 degrees off the facing: the player turns
+             * without walking (as nav turns) */
+            int dy = (s16)((s16)ap->yaw - f->yaw);
+            ap_stick(f, (s16)(f->yaw + (dy > 0 ? TRK_TURN_AHEAD : -TRK_TURN_AHEAD)), TRK_STICK_FULL);
+            return;
+        }
+        if (ap->mode == TRK_AP_BOX || (ap->flags & TRK_APF_NEED_A)) {
+            /* turned while blocked at the edge: hold still, the stall check
+             * then confirms against the game's own limits */
+            ap_stick(f, f->yaw, 0);
+            return;
+        }
+        /* walk-in door, on the spot and facing it: keep walking in */
+    }
+    yaw = yaw_to(f, tx, tz);
+    if (ap->win) {
+        int dy = (s16)(yaw - (s16)ap->yaw);
+        if (dy > ap->win) {
+            yaw = (s16)(ap->yaw + ap->win);
+        } else if (dy < -(int)ap->win) {
+            yaw = (s16)(ap->yaw - ap->win);
+        }
+    }
+    ap_stick(f, yaw, mag);
+}
+
+/* "Can't walk now" with the reason and the way out. */
+static void say_cant_walk(const PCAFrame* f) {
+    const PCKeybindings* kb = &g_pc_keybindings;
+    int mi = f->main_index;
+
+    if (f->msg_open || mi == mPlayer_INDEX_TALK) {
+        pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "Can't walk now: conversation open, press %s or %s", bind_name(kb->a),
+                 bind_name(kb->b));
+    } else if (f->menu_open) {
+        pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "Can't walk now: a menu is open, %s closes it", bind_name(kb->b));
+    } else if (f->paused) {
+        pca_say("Can't walk now: the game is paused", PCA_F_INTERRUPT | PCA_F_USER);
+    } else if (f->fading) {
+        pca_say("Can't walk now: changing place", PCA_F_INTERRUPT | PCA_F_USER);
+    } else if (mi == mPlayer_INDEX_SITDOWN || mi == mPlayer_INDEX_SITDOWN_WAIT) {
+        pca_say("Can't walk now: you are sitting. Move to stand up", PCA_F_INTERRUPT | PCA_F_USER);
+    } else if (mi >= mPlayer_INDEX_LIE_BED && mi <= mPlayer_INDEX_STANDUP_BED) {
+        pca_say("Can't walk now: you are in bed. Move to get up", PCA_F_INTERRUPT | PCA_F_USER);
+    } else if (mi >= mPlayer_INDEX_READY_ROD && mi <= mPlayer_INDEX_PUTAWAY_ROD) {
+        pca_say("Can't walk now: you are fishing", PCA_F_INTERRUPT | PCA_F_USER);
+    } else {
+        pca_say("Can't walk now: wait for the current action to finish", PCA_F_INTERRUPT | PCA_F_USER);
+    }
+    pca_log("TRACK can't walk: msg=%d menu=%d paused=%d fading=%d main=%d", f->msg_open, f->menu_open, f->paused,
+            f->fading, mi);
+}
+
+/* who: the character's plain name when the target is a character (followed
+ * if it moves or shows up), else NULL. oflags: the object's TRK_OF_*. */
+static int start_walk(const PCAFrame* f, int gx, int gz, int adjacent, const char* label, u32 key, int cat,
+                      const TrkApproach* ap, const char* who, int oflags) {
+    if (!f->player_free && !pca_nav_active()) {
+        say_cant_walk(f);
+        return 0;
+    }
+    ap_stop(0, "new walk");
+    if (!pca_nav_walk_to(gx, gz, adjacent, label)) {
+        pca_log("TRACK walk to %s (%d,%d) failed", label, gx, gz);
+        return 0; /* nav already said why */
+    }
+    s_walking = 1;
+    s_walk_key = key;
+    s_walk_start = f->ticks;
+    s_walk_gx = gx;
+    s_walk_gz = gz;
+    s_walk_adj = adjacent;
+    snprintf(s_walk_label, sizeof(s_walk_label), "%s", label ? label : "");
+    if (ap) {
+        s_walk_ap = *ap;
+    } else {
+        memset(&s_walk_ap, 0, sizeof(s_walk_ap));
+    }
+    s_walk_follow = who != NULL && who[0];
+    s_walk_live = (oflags & TRK_OF_LIVE) != 0;
+    s_walk_out = (oflags & TRK_OF_OUT) != 0;
+    s_walk_tries = 0;
+    s_walk_replans = 0;
+    s_walk_replan_at = f->ticks;
+    snprintf(s_walk_who, sizeof(s_walk_who), "%s", s_walk_follow ? who : "");
+    tb_start(key, cat, f->ticks);
+    pca_log("TRACK walking to %s (%d,%d) adjacent=%d approach=%d follow=%d live=%d", label, gx, gz, adjacent,
+            s_walk_ap.mode, s_walk_follow, s_walk_live);
+    return 1;
+}
+
+/* Re-plans the walk to character actor a (it moved, or it just came into
+ * sight). Nav speaks "Walking to <name>, N steps". */
+static int follow_replan(const PCAFrame* f, ACTOR* a, const char* why) {
+    int ux = w2u(a->world.position.x), uz = w2u(a->world.position.z);
+
+    pca_log("TRACK follow %s (%s): (%d,%d) -> (%d,%d)", s_walk_who, why, s_walk_gx, s_walk_gz, ux, uz);
+    if (!pca_nav_walk_to(ux, uz, 1, s_walk_who)) {
+        s_walking = 0; /* nav said why */
+        if (s_tb_key == s_walk_key) {
+            s_tb_key = 0;
+        }
+        return 0;
+    }
+    s_walking = 1;
+    s_walk_gx = ux;
+    s_walk_gz = uz;
+    s_walk_adj = 1;
+    s_walk_live = 1;
+    s_walk_out = 0;
+    memset(&s_walk_ap, 0, sizeof(s_walk_ap)); /* the person, not their door */
+    snprintf(s_walk_label, sizeof(s_walk_label), "%s", s_walk_who);
+    s_walk_start = f->ticks;
+    s_walk_replan_at = f->ticks;
+    s_walk_replans++;
+    return 1;
+}
+
+static void go_selected(const PCAFrame* f) {
+    char prefix[96];
+    int idx;
+    TrkObj* o = selection_for_use(f, prefix, sizeof(prefix), &idx);
+
+    if (!o) {
+        say_nothing();
+        return;
+    }
+    if ((s_walking && s_walk_key == o->key && pca_nav_active()) || s_ap.active) {
+        int was_nav = pca_nav_active();
+        pca_nav_cancel("Stopped"); /* speaks only when a walk was running */
+        ap_stop(0, "cancelled");
+        s_walking = 0;
+        s_tb_key = 0;
+        if (!was_nav) {
+            pca_say("Stopped", PCA_F_INTERRUPT | PCA_F_USER);
+        }
+        return;
+    }
+    if (prefix[0]) {
+        pca_say(prefix, PCA_F_INTERRUPT | PCA_F_USER);
+    }
+    if (o->dist == -1) {
+        pc_access_cue(PC_ACCESS_CUE_FAIL, 0.0f);
+        pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "%s is not reachable on foot", o->name);
+        return;
+    }
+    if (o->cat == PCA_CAT_VILLAGER || o->cat == PCA_CAT_SPECIAL_NPC) {
+        char who[TRK_NAME], label[TRK_NAME + 24];
+        const char* lab = o->name;
+
+        who[0] = '\0';
+        if (o->anm >= 1 && o->anm <= ANIMAL_NUM_MAX) {
+            npc_name_id_cached(Save_Get(animals[o->anm - 1]).id.npc_id, who, sizeof(who));
+        } else if ((o->key >> 28) == TRK_K_VILLAGER) {
+            npc_name_id_cached((u16)(o->key & 0xFFFFu), who, sizeof(who)); /* live villager: key = npc id */
+        }
+        if (!who[0]) {
+            char* cut;
+            snprintf(who, sizeof(who), "%s", o->name);
+            /* follow lines use the plain name, without add_obj's place suffix */
+            if ((cut = strstr(who, ", on the island")) != NULL || (cut = strstr(who, ", in town")) != NULL) {
+                *cut = '\0';
+            }
+        }
+        /* an out-of-sight villager: say honestly where the walk goes */
+        if (o->oflags & TRK_OF_LOST) {
+            snprintf(label, sizeof(label), "%s's house", who);
+            lab = label;
+        } else if (o->oflags & TRK_OF_NEAR_HOME) {
+            snprintf(label, sizeof(label), "%s's home acre", who);
+            lab = label;
+        } else if (o->oflags & TRK_OF_OUT) {
+            snprintf(label, sizeof(label), "%s's last known spot", who);
+            lab = label;
+        }
+        start_walk(f, o->gx, o->gz, o->adjacent, lab, o->key, o->cat, &o->ap, who, o->oflags);
+        return;
+    }
+    start_walk(f, o->gx, o->gz, o->adjacent, o->name, o->key, o->cat, &o->ap, NULL, o->oflags);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Markers: actions                                                          */
+/* ------------------------------------------------------------------------- */
+
+static int marker_action(int slot, const PCAFrame* f) {
+    int tap = pca_tap_count();
+    char label[24], buf[256];
+    int idx;
+
+    snprintf(label, sizeof(label), "Marker %d", slot + 1);
+    if (!tracker_usable(f) || !mFI_CheckFieldData()) {
+        pca_say("Markers are not available here", PCA_F_INTERRUPT | PCA_F_USER);
+        return 1;
+    }
+    ap_stop(0, "marker key");
+    place_refresh(f);
+    idx = mark_find(slot);
+
+    if (tap >= 3) {
+        if (s_mark_pending == slot) {
+            s_mark_pending = -1;
+        }
+        if (idx >= 0) {
+            memmove(&s_marks[idx], &s_marks[idx + 1], (size_t)(s_nmarks - idx - 1) * sizeof(s_marks[0]));
+            s_nmarks--;
+            marks_save();
+            s_dirty = 1;
+            pca_log("TRACK %s cleared", label);
+        }
+        pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "%s cleared", label);
+        return 1;
+    }
+
+    if (tap == 2) {
+        if (idx < 0) {
+            TrkMark* m;
+            if (s_nmarks >= TRK_MARK_MAX) {
+                pca_say("Marker storage is full", PCA_F_INTERRUPT | PCA_F_USER);
+                return 1;
+            }
+            m = &s_marks[s_nmarks++];
+            snprintf(m->town, sizeof(m->town), "%s", s_place.town);
+            m->land_id = s_place.land_id;
+            m->player = (s16)s_place.player;
+            m->scene = (s16)s_place.scene;
+            m->field = s_place.field;
+            m->slot = (s16)slot;
+            m->ux = (s16)f->ux;
+            m->uz = (s16)f->uz;
+            marks_save();
+            s_dirty = 1;
+            pca_log("TRACK %s saved at (%d,%d) scene=%d", label, f->ux, f->uz, f->scene);
+            pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "%s saved here", label);
+        } else if (s_marks[idx].ux == f->ux && s_marks[idx].uz == f->uz) {
+            pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "You are at %s", label);
+        } else {
+            /* wait briefly: a third tap clears instead */
+            s_mark_pending = slot;
+            s_mark_pending_at = f->ticks + TRK_MARK_WALK_MS;
+        }
+        return 1;
+    }
+
+    /* single tap: read */
+    if (idx < 0) {
+        if (pca_verbosity() >= 1) {
+            pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "%s empty. Double tap %s to save this spot", label,
+                     pca_action_key_name(PCA_ACT_MARK_1 + slot));
+        } else {
+            pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "%s empty", label);
+        }
+        return 1;
+    } else {
+        TrkObj tmp;
+        char full[256];
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.ux = tmp.gx = s_marks[idx].ux;
+        tmp.uz = tmp.gz = s_marks[idx].uz;
+        tmp.adjacent = 0;
+        snprintf(tmp.name, sizeof(tmp.name), "%s", label);
+        describe_full(f, &tmp, obj_path_dist(&tmp), full, sizeof(full));
+        snprintf(buf, sizeof(buf), "%s", full);
+        pca_say(buf, PCA_F_INTERRUPT | PCA_F_USER);
+        pca_set_context_text(buf);
+    }
+    return 1;
+}
+
+static void marker_pending_update(const PCAFrame* f) {
+    char label[24];
+    int slot, idx;
+
+    if (s_mark_pending < 0 || (Sint32)(f->ticks - s_mark_pending_at) < 0) {
+        return;
+    }
+    slot = s_mark_pending;
+    s_mark_pending = -1;
+    idx = mark_find(slot);
+    if (idx < 0) {
+        return;
+    }
+    snprintf(label, sizeof(label), "Marker %d", slot + 1);
+    start_walk(f, s_marks[idx].ux, s_marks[idx].uz, 0, label, TRK_KEY(TRK_K_MARK, slot), PCA_CAT_MARK, NULL, NULL, 0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Target beacon and radar                                                   */
+/* ------------------------------------------------------------------------- */
+
+/* During a walk to a character: re-plan when it moved more than two tiles
+ * from the goal (one when the player is close), or when it comes into sight
+ * while the walk heads for its house or last known spot. */
+static void follow_update(const PCAFrame* f) {
+    ACTOR* a;
+    int ux, uz, dg, dp;
+
+    if (!s_walk_follow || !f->player_free || s_walk_replans >= TRK_FOLLOW_MAX ||
+        (Uint32)(f->ticks - s_walk_replan_at) < TRK_FOLLOW_MS) {
+        return;
+    }
+    a = npc_actor_for_key(f, s_walk_key);
+    if (a == NULL) {
+        return;
+    }
+    ux = w2u(a->world.position.x);
+    uz = w2u(a->world.position.z);
+    dg = abs(ux - s_walk_gx) > abs(uz - s_walk_gz) ? abs(ux - s_walk_gx) : abs(uz - s_walk_gz);
+    dp = abs(ux - f->ux) > abs(uz - f->uz) ? abs(ux - f->ux) : abs(uz - f->uz);
+    /* more than two tiles off (two once close: a one-tile drift is left to
+     * the arrival check, so nav does not re-announce every step) */
+    if (s_walk_live && !(dg > 2 || (dg >= 2 && dp <= 3))) {
+        return;
+    }
+    if (pca_nav_path_distance(ux, uz) < 0) {
+        /* across water or fenced off: a re-plan would fail and cancel the
+         * walk, so keep the current one (the arrival check reports it) */
+        s_walk_replan_at = f->ticks;
+        pca_log("TRACK follow %s: (%d,%d) not reachable, keeping the walk", s_walk_who, ux, uz);
+        return;
+    }
+    follow_replan(f, a, s_walk_live ? "moved" : "came into sight");
+}
+
+/* The walk to a character ended: in talk range (the game's own test,
+ * weight_of_talk_position: distance and facing), else follow again a few
+ * times, else say where they went. Returns 1 when handled. */
+static int arrive_character(const PCAFrame* f) {
+    ACTOR* a = npc_actor_for_key(f, s_walk_key);
+    float ax, az, d, range;
+    int ux, uz, moved, yd, in_range;
+    char off[64];
+
+    if (a == NULL) {
+        if (s_walk_live) {
+            int home = 0;
+            if ((s_walk_key >> 28) == TRK_K_VILLAGER) {
+                /* a villager who vanished on the way in is usually indoors now */
+                for (int i = 0; i < ANIMAL_NUM_MAX; i++) {
+                    Animal_c* an = Save_GetPointer(animals[i]);
+                    if (TRK_KEY(TRK_K_VILLAGER, an->id.npc_id) == s_walk_key) {
+                        mNPS_schedule_c* sc = mNPS_get_schedule_area(&an->id);
+                        home = sc != NULL && (sc->current_type == mNPS_SCHED_IN_HOUSE ||
+                                              sc->current_type == mNPS_SCHED_SLEEP);
+                        break;
+                    }
+                }
+            }
+            pca_sayf(PCA_F_INTERRUPT, "%s %s", s_walk_who, home ? "went home" : "is out of sight");
+            pca_log("TRACK arrive: %s out of sight (home=%d)", s_walk_who, home);
+            return 1;
+        }
+        if (s_walk_ap.mode != TRK_AP_NONE) {
+            return 0; /* at home: the door approach follows */
+        }
+        if (s_walk_out) {
+            pca_sayf(0, "%s is not in sight here", s_walk_who);
+            pca_log("TRACK arrive: %s not in sight", s_walk_who);
+            return 1;
+        }
+        return 0;
+    }
+    ax = a->world.position.x;
+    az = a->world.position.z;
+    d = sqrtf((ax - f->px) * (ax - f->px) + (az - f->pz) * (az - f->pz));
+    range = a->talk_distance > 1.0f ? a->talk_distance : TRK_TALK_DIST;
+    yd = abs((s16)(f->yaw - yaw_to(f, ax, az)));
+    ux = w2u(ax);
+    uz = w2u(az);
+    moved = ux != s_walk_gx || uz != s_walk_gz;
+    pca_log("TRACK arrive at %s: dist=%d range=%d yaw off=%04X moved=%d", s_walk_who, (int)d, (int)range, yd, moved);
+    /* small margin only: a gyroid's talk_distance is 43 (ac_haniwa.c), barely
+     * more than one tile */
+    in_range = d <= range - 2.0f;
+    if (in_range && yd < TRK_TALK_YAW) {
+        if (pca_verbosity() >= 1) {
+            pca_say("Press Space to talk", 0); /* queued after nav's "Arrived" */
+        }
+        return 1;
+    }
+    /* in_range here means not facing them: nav's re-plan turns the player */
+    if (s_walk_tries < TRK_FOLLOW_TRIES && f->player_free && (moved || !s_walk_live || in_range)) {
+        /* moved, just came into sight, or in range but not facing them */
+        s_walk_tries++;
+        follow_replan(f, a, "arrived out of range");
+        return 1;
+    }
+    offset_text(ux - f->ux, uz - f->uz, off, sizeof(off));
+    if (moved) {
+        pca_sayf(PCA_F_INTERRUPT, "%s moved, %s", s_walk_who, off); /* replaces nav's "Arrived" */
+    } else if (d < range + 40.0f) {
+        pca_sayf(0, "Step toward %s, %s", s_walk_who, off); /* stopped just out of talk range */
+    }
+    return 1;
+}
+
+static void walk_update(const PCAFrame* f) {
+    int dx, dz, near;
+    TrkObj* o;
+
+    if (!s_walking) {
+        return;
+    }
+    if (pca_nav_active()) {
+        follow_update(f);
+        return;
+    }
+    if (f->ticks - s_walk_start < 300) {
+        return;
+    }
+    s_walking = 0;
+    if (!f->player_free || f->fading || pca_pad_user_stick()) {
+        if (s_tb_key == s_walk_key) {
+            s_tb_key = 0;
+        }
+        return;
+    }
+    /* only after a real arrival: on the goal, or next to it for adjacent walks
+     * (a walk stopped with Backspace, which nav takes, or stuck ends elsewhere) */
+    dx = abs(f->ux - s_walk_gx);
+    dz = abs(f->uz - s_walk_gz);
+    near = s_walk_adj ? (dx <= 1 && dz <= 1 && (dx | dz) != 0) : (dx == 0 && dz == 0);
+    if (s_walk_follow && near && arrive_character(f)) {
+        if (!s_walking && s_tb_key == s_walk_key) {
+            s_tb_key = 0; /* done; a re-plan (s_walking again) keeps the beacon */
+        }
+        return;
+    }
+    if (s_tb_key == s_walk_key) {
+        s_tb_key = 0; /* arrived or stopped: nav gives its own cue */
+    }
+    if (s_walk_ap.mode == TRK_AP_NONE) {
+        return;
+    }
+    if (!near) {
+        pca_log("TRACK walk ended at (%d,%d), goal (%d,%d): no approach", f->ux, f->uz, s_walk_gx, s_walk_gz);
+        return;
+    }
+    /* door points follow the loaded actor: take the latest scan's approach */
+    o = find_obj_key(s_walk_key);
+    if (o != NULL && o->ap.mode == s_walk_ap.mode) {
+        s_walk_ap = o->ap;
+    }
+    ap_start(f, &s_walk_ap);
+}
+
+static void target_beacon_update(const PCAFrame* f) {
+    int walking = s_walking && s_walk_key == s_tb_key;
+    TrkObj* o;
+
+    if (!s_tb_key) {
+        return;
+    }
+    if (!walking && (Sint32)(f->ticks - s_tb_until) >= 0) {
+        s_tb_key = 0;
+        return;
+    }
+    if (f->paused || f->menu_open || f->msg_open || f->fading || (Sint32)(f->ticks - s_tb_next) < 0) {
+        return;
+    }
+    s_tb_next = f->ticks + TRK_TB_PERIOD_MS;
+    o = find_obj_cat_key(s_tb_cat, s_tb_key);
+    if (o) {
+        ping_unit(f, o->cat, o->ux, o->uz);
+    }
+}
+
+static int radar_cat_ok(int cat, int indoors) {
+    switch (cat) {
+        case PCA_CAT_VILLAGER:
+        case PCA_CAT_SPECIAL_NPC:
+        case PCA_CAT_BUILDING:
+        case PCA_CAT_ITEM:
+        case PCA_CAT_ROCK:
+        case PCA_CAT_BURIED:
+        case PCA_CAT_SIGN:
+        case PCA_CAT_BUG:
+        case PCA_CAT_FISH:
+        case PCA_CAT_DANGER:
+        case PCA_CAT_POI:
+        case PCA_CAT_MARK:
+            return 1;
+        case PCA_CAT_FURNITURE:
+            return indoors;
+        default:
+            return 0;
+    }
+}
+
+static void radar_update(const PCAFrame* f) {
+    struct {
+        int i;
+        float d2;
+    } best[TRK_RADAR_COUNT];
+    int nbest = 0;
+    const float r2 = TRK_RADAR_RANGE * TRK_RADAR_RANGE;
+
+    if (!g_pc_settings.access_beacons) {
+        s_nping = 0;
+        return;
+    }
+    /* fire staggered pings that are due */
+    for (int i = 0; i < s_nping;) {
+        if ((Sint32)(f->ticks - s_ping[i].at) >= 0) {
+            ping_unit(f, s_ping[i].cat, s_ping[i].ux, s_ping[i].uz);
+            memmove(&s_ping[i], &s_ping[i + 1], (size_t)(s_nping - i - 1) * sizeof(s_ping[0]));
+            s_nping--;
+        } else {
+            i++;
+        }
+    }
+    if (f->paused || f->menu_open || f->msg_open || f->fading || s_tb_key || s_nping > 0) {
+        return;
+    }
+    if ((Sint32)(f->ticks - s_radar_next) < 0) {
+        return;
+    }
+    s_radar_next = f->ticks + TRK_RADAR_MS;
+
+    /* nearest notable objects within range */
+    for (int i = 0; i < s_nobj; i++) {
+        const TrkObj* o = &s_obj[i];
+        float dx, dz, d2;
+        int j;
+
+        if (!radar_cat_ok(o->cat, f->indoors)) {
+            continue;
+        }
+        dx = (o->ux * 40.0f + 20.0f - f->px) / 40.0f;
+        dz = (o->uz * 40.0f + 20.0f - f->pz) / 40.0f;
+        d2 = dx * dx + dz * dz;
+        if (d2 > r2) {
+            continue;
+        }
+        if (nbest == TRK_RADAR_COUNT && d2 >= best[nbest - 1].d2) {
+            continue;
+        }
+        if (nbest < TRK_RADAR_COUNT) {
+            nbest++;
+        }
+        for (j = nbest - 1; j > 0 && best[j - 1].d2 > d2; j--) {
+            best[j] = best[j - 1];
+        }
+        best[j].i = i;
+        best[j].d2 = d2;
+    }
+    for (int k = 0; k < nbest; k++) {
+        const TrkObj* o = &s_obj[best[k].i];
+        s_ping[k].cat = o->cat;
+        s_ping[k].ux = o->ux;
+        s_ping[k].uz = o->uz;
+        s_ping[k].at = f->ticks + (Uint32)(k * TRK_RADAR_GAP_MS);
+    }
+    s_nping = nbest;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Module entry points                                                       */
+/* ------------------------------------------------------------------------- */
+
+/* Forget everything tied to the current scene (selection category is kept). */
+static void reset_scene_state(void) {
+    ap_stop(0, "scene change");
+    memset(&s_walk_ap, 0, sizeof(s_walk_ap));
+    s_nobj = 0;
+    s_nstruct = 0;
+    s_nwarp = 0;
+    s_valid = 0;
+    s_dirty = 1;
+    memset(s_cat_first, 0, sizeof(s_cat_first));
+    memset(s_cat_count, 0, sizeof(s_cat_count));
+    memset(s_sel_key, 0, sizeof(s_sel_key));
+    memset(s_sel_idx, 0, sizeof(s_sel_idx));
+    memset(s_sel_name, 0, sizeof(s_sel_name));
+    s_intro_presel = 0; /* selections are gone: choose a house again if still choosing */
+    cache_clear();
+    s_walking = 0;
+    s_walk_key = 0;
+    s_walk_label[0] = '\0';
+    s_walk_follow = 0;
+    s_walk_live = 0;
+    s_walk_out = 0;
+    s_walk_tries = 0;
+    s_walk_replans = 0;
+    s_walk_who[0] = '\0';
+    s_tb_key = 0;
+    s_nping = 0;
+    s_radar_next = 0;
+    s_mark_pending = -1;
+    s_place.valid = 0;
+}
+
+/* Free roam in a play scene with nothing on top (where Backspace and F1 are
+ * about walking, not a menu or conversation). */
+static int tracker_free_context(const PCAFrame* f) {
+    return f->game_class == PCA_GAME_PLAY && f->play && f->player && !f->menu_open && !f->msg_open && !f->paused &&
+           !f->title_demo;
+}
+
+/* F1 while lining up after a walk (tap 1 only; nav answers during the walk).
+ * During the intro's house choice F1 once is the scenes module's explanation;
+ * F1 twice says how the tracker finds the houses (three times: all keys). */
+static int tracker_help(const PCAFrame* f, int tap) {
+    /* s_intro_houses is from the last scan (up to 0.5 s old, or a scene ago
+     * while fading): confirm the choice is still running */
+    if (tap == 2 && s_intro_houses && !s_ap.active && tracker_free_context(f) && !f->indoors &&
+        intro_choosing_house(f)) {
+        pca_say("The houses are in the object tracker under Buildings and doors, and each says if it is free. Page Up "
+                "and Page Down choose one, Home says where it is, End walks to its door and lines you up, then press "
+                "Space to look inside. F1 three times: all tracker keys.", PCA_F_INTERRUPT | PCA_F_USER);
+        pca_log("TRACK help: intro houses");
+        return 1;
+    }
+    if (tap != 1 || !s_ap.active || !tracker_free_context(f)) {
+        return 0;
+    }
+    pca_sayf(PCA_F_INTERRUPT | PCA_F_USER,
+             "Lining up with %s. Backspace, a movement key or Space stops. F1 twice: tracker and toggle keys.",
+             s_walk_label[0] ? s_walk_label : "the target");
+    pca_log("TRACK help: approach");
+    return 1;
+}
+
+/* Backspace when nav is not walking (nav claims it only during a walk): stop
+ * the post-walk push or a marker walk about to start, else "Not walking". */
+static int tracker_cancel(const PCAFrame* f) {
+    if (s_ap.active || s_mark_pending >= 0) {
+        ap_stop(0, "Backspace");
+        s_mark_pending = -1;
+        s_walking = 0;
+        s_tb_key = 0;
+        pca_say("Stopped", PCA_F_INTERRUPT | PCA_F_USER);
+        return 1;
+    }
+    if (!tracker_free_context(f)) {
+        return 0; /* not ours in menus and conversations: stay silent */
+    }
+    pca_say("Not walking", PCA_F_INTERRUPT | PCA_F_USER);
+    return 1;
+}
+
+void pca_tracker_init(void) {
+    for (int c = 0; c < PCA_CAT_COUNT; c++) {
+        s_cat_rank[c] = -1;
+        s_log_count[c] = 0;
+    }
+    for (int r = 0; r < TRK_NUM_ORDER; r++) {
+        s_cat_rank[(int)s_cat_order[r]] = r;
+    }
+    reset_scene_state();
+    s_sel_cat = -1;
+    s_sort_alpha = 0;
+    marks_load();
+    pca_register_help(tracker_help);
+}
+
+void pca_tracker_invalidate(void) {
+    s_dirty = 1;
+}
+
+void pca_tracker_update(const PCAFrame* f) {
+    if (f->game_class != PCA_GAME_PLAY || !f->play || f->nes_active) {
+        /* includes the NES emulator, where no stick override may stay (G13) */
+        if (s_valid || s_nobj || s_ap.active || s_ap.owned || s_walking) {
+            if (f->game_class == PCA_GAME_FAMICOM || f->nes_active) {
+                pca_log("TRACK reset: NES game");
+            }
+            reset_scene_state();
+        }
+        return;
+    }
+    if (f->game_changed) {
+        reset_scene_state();
+    }
+    if (!f->player || f->title_demo) {
+        ap_stop(0, "no player");
+        s_nping = 0;
+        s_mark_pending = -1;
+        return;
+    }
+    if (!f->paused && !f->fading && (s_dirty || !s_valid || f->ticks - s_last_scan >= TRK_SCAN_MS)) {
+        scan(f);
+    }
+    marker_pending_update(f);
+    walk_update(f);
+    approach_update(f);
+    target_beacon_update(f);
+    radar_update(f);
+}
+
+/* Actions arrive between frames: make sure the snapshot's play instance is
+ * still the live game (a scene can end between the snapshot and the key). */
+static int tracker_usable(const PCAFrame* f) {
+    return f->game_class == PCA_GAME_PLAY && f->play && f->player && !f->title_demo && gamePT != NULL &&
+           (GAME*)f->game == gamePT && (GAME*)f->play == gamePT;
+}
+
+int pca_tracker_action(int action, const PCAFrame* f) {
+    if (action >= PCA_ACT_MARK_1 && action <= PCA_ACT_MARK_10) {
+        return marker_action(action - PCA_ACT_MARK_1, f);
+    }
+    if (action == PCA_ACT_NAV_CANCEL) {
+        return tracker_cancel(f);
+    }
+    switch (action) {
+        case PCA_ACT_TRACK_CAT_PREV:
+        case PCA_ACT_TRACK_CAT_NEXT:
+        case PCA_ACT_TRACK_PREV:
+        case PCA_ACT_TRACK_NEXT:
+        case PCA_ACT_TRACK_READ:
+        case PCA_ACT_TRACK_GO:
+        case PCA_ACT_TRACK_SORT:
+            break;
+        default:
+            return 0;
+    }
+    if (!tracker_usable(f)) {
+        pca_say("Object tracker is not available here", PCA_F_INTERRUPT | PCA_F_USER);
+        return 1;
+    }
+    ensure_fresh(f);
+    switch (action) {
+        case PCA_ACT_TRACK_CAT_PREV:
+            change_category(f, -1);
+            break;
+        case PCA_ACT_TRACK_CAT_NEXT:
+            change_category(f, 1);
+            break;
+        case PCA_ACT_TRACK_PREV:
+            move_object(f, -1);
+            break;
+        case PCA_ACT_TRACK_NEXT:
+            move_object(f, 1);
+            break;
+        case PCA_ACT_TRACK_READ:
+            read_selected(f);
+            break;
+        case PCA_ACT_TRACK_GO:
+            go_selected(f);
+            break;
+        case PCA_ACT_TRACK_SORT:
+            s_sort_alpha = !s_sort_alpha;
+            scan(f);
+            pca_say(s_sort_alpha ? "Sorted alphabetically" : "Sorted by distance", PCA_F_INTERRUPT | PCA_F_USER);
+            pca_log("TRACK sort alpha=%d", s_sort_alpha);
+            break;
+        default:
+            break;
+    }
+    return 1;
+}

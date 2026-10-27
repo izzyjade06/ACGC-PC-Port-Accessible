@@ -46,6 +46,42 @@ int  pc_settings_menu_capture_blocking(void);
  * style). Font projection must already be loaded by the caller. */
 void pc_settings_menu_draw(struct game_s* game, int with_dim_backdrop);
 
+/* --- Read-only view for the accessibility layer (pc_access_pcmenu.c) --- */
+
+enum {
+    PC_SETTINGS_SUB_SETTINGS = 0,     /* tab row + items + Apply + Back */
+    PC_SETTINGS_SUB_CONFIRM_RES = 1,  /* Keep / Revert after a resolution change */
+    PC_SETTINGS_SUB_CONFIRM_BACK = 2, /* Keep editing / Discard */
+    PC_SETTINGS_SUB_BINDINGS = 3,     /* keybinding editor */
+};
+
+typedef struct {
+    int sub;        /* PC_SETTINGS_SUB_* */
+    int tab;        /* current tab */
+    int tab_count;
+    int sel;        /* SETTINGS: -1 tab row, 0..items-1 item, items = Apply, items+1 = Back;
+                       BINDINGS: row, rows = Restore Defaults, rows+1 = Back; confirm pages: choice 0/1 */
+    int count;      /* focusable rows on the page (for "n of m"; tab row not counted) */
+    int col;        /* BINDINGS: 0 keyboard, 1 gamepad */
+    int capture;    /* BINDINGS: waiting for a key / button */
+    int dirty;      /* unapplied changes */
+    int restart;    /* a change needs a game restart */
+    int res_secs;   /* CONFIRM_RES: seconds until auto-revert */
+} PCSettingsMenuFocus;
+
+/* Fills `out` and returns 1 while the menu is active, else 0. */
+int  pc_settings_menu_get_focus(PCSettingsMenuFocus* out);
+/* Speakable text of the focused element, without position ("Display: Windowed").
+ * detail=1 adds state such as "changed" and "needs restart". */
+void pc_settings_menu_focus_text(char* buf, int size, int detail);
+/* Speakable intro for the current sub-page ("Keybindings", "Keep this resolution? ..."). */
+void pc_settings_menu_page_text(char* buf, int size);
+/* Tab name ("Video", "Access"), "" if out of range. */
+const char* pc_settings_menu_tab_name(int tab);
+/* One-shot result of the last action ("Settings applied", "A set to Space"), or NULL.
+ * The returned text stays valid until the next call. */
+const char* pc_settings_menu_pop_notice(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -643,6 +643,23 @@ extern int mEv_get_end_time(int event_type) {
     }
 }
 
+#ifdef TARGET_PC
+/* Accessibility layer (pc_access_info.c): 24-bit mask of today's active hours
+ * for event_table id `event` (bit n = hour n), 0 when not scheduled today. */
+extern u32 mEv_pc_get_active_hours(int event) {
+    u8 idx;
+
+    if (event < 0 || event >= mEv_EVENT_NUM) {
+        return 0;
+    }
+    idx = index_today[event];
+    if (idx >= mEv_TODAY_EVENT_NUM) {
+        return 0;
+    }
+    return event_today[idx].active_hours & 0x00FFFFFF;
+}
+#endif
+
 static int search_empty_event_today() {
     int i;
 

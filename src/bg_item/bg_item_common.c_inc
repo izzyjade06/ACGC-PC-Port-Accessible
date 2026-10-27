@@ -822,6 +822,14 @@ static int fruit_set(mActor_name_t fg_item, int ut_x, int ut_z, s16 num, int dro
     int drop_res;
     int i;
 
+#ifdef TARGET_PC
+    {
+        /* accessibility: announce what fell from a tree / balloon (pc_access_mech.c) */
+        extern void pca_mech_on_fruit_set(mActor_name_t item, int ut_x, int ut_z, int count);
+        pca_mech_on_fruit_set(fg_item, ut_x, ut_z, num);
+    }
+#endif
+
     mFI_UtNum2CenterWpos(&target_wpos, ut_x, ut_z);
     target_wpos.y = mCoBG_GetBgY_OnlyCenter_FromWpos2(target_wpos, -1.0f);
 

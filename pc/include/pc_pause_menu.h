@@ -26,6 +26,17 @@ int  pc_pause_menu_handle_event(const SDL_Event* e);
  * after game_main() returns. No-op if not paused. */
 void pc_pause_menu_draw(struct game_s* game);
 
+/* Read-only view for the accessibility layer (pc_access_pcmenu.c). */
+enum {
+    PC_PAUSE_PAGE_MAIN = 0,         /* Resume / Settings / Quit Game */
+    PC_PAUSE_PAGE_SETTINGS = 1,     /* shared settings menu (pc_settings_menu) */
+    PC_PAUSE_PAGE_CONFIRM_QUIT = 2, /* No / Yes */
+};
+int         pc_pause_menu_page(void);            /* PC_PAUSE_PAGE_*, -1 when not paused */
+int         pc_pause_menu_selection(void);       /* selected row on the main or confirm page */
+int         pc_pause_menu_item_count(void);      /* rows on the main or confirm page */
+const char* pc_pause_menu_item_label(int idx);   /* row label on the main or confirm page, "" if out of range */
+
 #ifdef __cplusplus
 }
 #endif

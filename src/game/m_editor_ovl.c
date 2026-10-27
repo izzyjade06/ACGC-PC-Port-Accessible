@@ -1773,6 +1773,10 @@ static void mED_move_Play(Submenu* submenu, mSM_MenuInfo_c* menu_info) {
     editor_ovl->command_processed = FALSE;
     if (submenu->overlay->address_ovl != NULL &&
         submenu->overlay->menu_info[mSM_OVL_ADDRESS].next_proc_status == mSM_OVL_PROC_WAIT) {
+#if defined(TARGET_PC) && defined(KEYBOARD_TYPING)
+        /* address book has focus: let the keyboard drive the pad without leaving typing mode */
+        { extern void pc_typing_set_editor_state(int); pc_typing_set_editor_state(2 /* SUSPENDED */); }
+#endif
         editor_ovl->stick_area = mED_STICK_AREA_CENTER;
         editor_ovl->command = mED_COMMAND_NONE;
         editor_ovl->last_buttons =
@@ -1812,12 +1816,12 @@ static void mED_move_Play(Submenu* submenu, mSM_MenuInfo_c* menu_info) {
 
 #if defined(TARGET_PC) && defined(KEYBOARD_TYPING)
         {
-            extern int g_pc_editor_active;
             extern int g_pc_typing_mode;
             extern int pc_typing_queue_pop(int*);
+            extern void pc_typing_set_editor_state(int);
             int pc_typed_char = 0;
             int typed;
-            g_pc_editor_active = 1;
+            pc_typing_set_editor_state(1 /* PC_TYPING_EDITOR_ACCEPTING */);
 
             if (g_pc_typing_mode && pc_typing_queue_pop(&typed)) {
                 pc_typed_char = 1;
@@ -1832,12 +1836,22 @@ static void mED_move_Play(Submenu* submenu, mSM_MenuInfo_c* menu_info) {
                 } else if (typed == 260) {
                     editor_ovl->command = mED_COMMAND_CURSOL_LOWER;
                 } else if (typed == 261) {
-                    if (editor_ovl->max_line_no <= 1) {
+                    if (menu_info->data0 == mED_TYPE_BOARD && submenu->overlay->board_ovl != NULL &&
+                        submenu->overlay->board_ovl->field == mBD_FIELD_HEADER) {
+                        /* Enter in the letter greeting goes on to the body instead of ending the letter */
+                        editor_ovl->command = mED_COMMAND_CURSOL_LOWER;
+                    } else if (editor_ovl->max_line_no <= 1) {
                         editor_ovl->command = mED_COMMAND_END_EDIT;
                     } else {
                         editor_ovl->now_code = CHAR_NEW_LINE;
                         editor_ovl->command = mED_COMMAND_OUTPUT_CODE;
                     }
+                } else if (typed == 262) { /* PC_TYPING_CMD_FINISH (Ctrl+Enter) */
+                    editor_ovl->command = mED_COMMAND_END_EDIT;
+                } else if (typed == 263) { /* PC_TYPING_CMD_EXCHANGE (Ctrl+X) */
+                    editor_ovl->command = mED_COMMAND_EXCHANGE_CODE;
+                } else if (typed > 255) {
+                    editor_ovl->command = mED_COMMAND_NONE;
                 } else {
                     editor_ovl->now_code = (u8)typed;
                     editor_ovl->command = mED_COMMAND_OUTPUT_CODE;
@@ -1876,6 +1890,10 @@ static void mED_move_Play(Submenu* submenu, mSM_MenuInfo_c* menu_info) {
 }
 
 static void mED_move_Wait(Submenu* submenu, mSM_MenuInfo_c* menu_info) {
+#if defined(TARGET_PC) && defined(KEYBOARD_TYPING)
+    /* a warning popup is on top: the keyboard must be able to dismiss it while typing mode stays on */
+    { extern void pc_typing_set_editor_state(int); pc_typing_set_editor_state(2 /* SUSPENDED */); }
+#endif
     if (submenu->menu_type != menu_info->next_menu_type) {
         menu_info->proc_status = mSM_OVL_PROC_PLAY;
     }
@@ -1883,7 +1901,7 @@ static void mED_move_Wait(Submenu* submenu, mSM_MenuInfo_c* menu_info) {
 
 static void mED_move_End(Submenu* submenu, mSM_MenuInfo_c* menu_info) {
 #if defined(TARGET_PC) && defined(KEYBOARD_TYPING)
-    { extern int g_pc_editor_active; g_pc_editor_active = 0; }
+    { extern void pc_typing_set_editor_state(int); pc_typing_set_editor_state(0 /* CLOSED */); }
 #endif
     submenu->overlay->editor_ovl->_22 = 0;
     (*submenu->overlay->move_End_proc)(submenu, menu_info);
@@ -2633,3 +2651,17 @@ extern void mED_editor_ovl_destruct(Submenu* submenu) {
 
     overlay->editor_ovl = NULL;
 }
+
+#ifdef TARGET_PC
+/* Accessibility (pc_access_editor.c): character code of an on-screen keyboard
+ * cell for the editor's current page/shift/layout, -1 if out of range. */
+extern int mED_pc_get_key_code(mED_Ovl_c* editor_ovl, int col, int row) {
+    if (editor_ovl == NULL || col < 0 || col >= mED_COLUMNS || row < 0 || row >= mED_ROWS ||
+        editor_ovl->arrange >= mED_ARRANGE_NUM || editor_ovl->shift_mode >= mED_SHIFT_NUM ||
+        editor_ovl->input_mode >= mED_INPUT_MODE_NUM) {
+        return -1;
+    }
+
+    return mED_get_code(editor_ovl, col, row);
+}
+#endif
