@@ -1,0 +1,36 @@
+# Drive the intro to the first free-roam moment in town, then dump the walkability map.
+log "t4 map"
+wait 340
+press A
+mash A 150 "your name, up to" 200
+wait 30
+press DOWN
+wait 30
+press A
+wait 40
+press RIGHT
+wait 20
+press A
+wait 40
+press START
+wait 120
+mash A 150 "town name, up to" 80
+wait 30
+press DOWN
+wait 30
+press A
+wait 40
+press RIGHT
+wait 20
+press A
+wait 40
+press START
+wait 120
+mash A 150 "leave the station" 150
+wait 30
+dump_map
+stick 0 -80 120
+wait 240
+action LOCATION
+wait 60
+quit

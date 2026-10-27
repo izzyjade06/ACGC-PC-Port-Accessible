@@ -1,0 +1,57 @@
+# Full intro: title -> K.K. setup -> train with Rover -> name -> town name -> arrival -> Tom Nook.
+log "t3 intro"
+wait 340
+press A
+mash A 150 "your name" 150
+wait 60
+press DOWN
+wait 30
+press A
+wait 40
+press RIGHT
+wait 20
+press A
+wait 40
+action READ_CONTEXT
+wait 60
+press START
+wait 120
+mash A 150 "destination" 40
+wait 60
+press DOWN
+wait 30
+press A
+wait 40
+press RIGHT
+wait 20
+press A
+wait 40
+press START
+wait 120
+mash A 150 "acre" 150
+action LOCATION
+wait 60
+action COORDS
+wait 60
+action READ_FACING
+wait 60
+wait_speech "leave the station" 900
+stick 0 -80 150
+mash A 150 "house" 150
+wait 60
+action TIME
+wait 60
+action MONEY
+wait 60
+action POCKETS
+wait 60
+action VILLAGERS
+wait 60
+wait 120
+action TRACK_CAT_NEXT
+wait 40
+action TRACK_NEXT
+wait 40
+action TRACK_READ
+wait 60
+quit

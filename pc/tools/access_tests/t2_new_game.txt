@@ -1,0 +1,71 @@
+# New game from an empty save: title -> Start Game -> first-time setup dialogue -> train with Rover.
+# Mashes A with pauses and records everything spoken.
+log "t2 new game"
+wait 300
+press A 2
+wait 240
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+press A 2
+wait 90
+action LOCATION
+wait 60
+quit

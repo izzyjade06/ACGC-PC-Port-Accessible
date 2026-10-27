@@ -1,0 +1,28 @@
+# Verify: diagonal bridge crossing both ways from the save fixture, and stepping through a whole tracker category.
+log "v2 bridge and signs"
+wait 340
+press A
+mash A 60 "acre" 80
+wait_speech "part-time job" 600
+wait 120
+log "BRIDGE north end"
+walk_to 38 36 0 3000
+wait 30
+log "BRIDGE cross south"
+walk_to 36 40 0 3000
+wait 30
+action COORDS
+wait 40
+log "BRIDGE cross back north"
+walk_to 38 36 0 3000
+wait 30
+action COORDS
+wait 40
+log "SIGNS step through the whole category"
+mash_action TRACK_CAT_NEXT "Signs" 12
+wait 10
+mash_action TRACK_NEXT "no-such-text" 55
+wait 10
+action TRACK_NEXT
+wait 30
+quit

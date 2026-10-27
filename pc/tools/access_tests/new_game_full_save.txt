@@ -1,0 +1,172 @@
+# pt_fixture run 10: new game -> house -> payment -> shop -> uniform -> gyroid -> villager -> save
+log "run10"
+wait 340
+press A
+mash A 60 "your name, up to" 400
+wait 30
+press DOWN
+wait 30
+press A
+wait 40
+press RIGHT
+wait 20
+press A
+wait 40
+press START
+wait 120
+mash A 60 "town name, up to" 200
+wait 30
+press DOWN
+wait 30
+press A
+wait 40
+press RIGHT
+wait 20
+press A
+wait 40
+press START
+wait 120
+mash A 60 "walk south" 300
+wait 30
+log "STEP1 station: auto-walk out (holding S is blocked, see run2)"
+walk_to 57 25 0 600
+log "STEP1d Tom Nook dialogue"
+mash A 60 "Choose a house" 250
+wait 60
+log "STEP2b tracker: the nearest free house is preselected"
+action TRACK_READ
+wait 60
+action TRACK_GO
+wait_speech "Arrived" 1500
+wait 60
+log "STEP2c press A at the door"
+press A
+wait 30
+mash A 60 "Empty house" 60
+wait 90
+log "STEP2e leave house"
+stick 0 -80 60
+wait_speech "acre" 600
+log "STEP2f payment dialogue"
+mash A 60 "Part-time job" 300
+wait 60
+action HELP
+wait 300
+action MONEY
+wait 120
+action POCKETS
+wait 120
+log "STEP3 go to the shop"
+dump_map
+mash_action TRACK_CAT_NEXT "Buildings" 20
+wait 40
+mash_action TRACK_NEXT "Nook's Cranny" 30
+wait 40
+action TRACK_GO
+wait_speech "Tom Nook:" 6000
+log "STEP3b shop dialogue"
+mash A 60 "change into your work uniform" 200
+wait 60
+action HELP
+wait 300
+action POCKETS
+wait 150
+log "STEP3c wear the uniform"
+press START
+wait 90
+press A
+wait 40
+press A
+wait 40
+mash UP 30 "drop to wear" 6
+wait 30
+action READ_CONTEXT
+wait 120
+press A
+wait_speech "Wearing" 120
+wait 60
+log "STEP3c2 close the pockets"
+press B
+wait_speech "Report back" 300
+wait 30
+action HELP
+wait 300
+log "STEP3d talk to Tom Nook again"
+mash_action TRACK_CAT_NEXT "Characters" 20
+wait 40
+action TRACK_GO
+wait_speech "Arrived" 600
+wait 30
+mash A 60 "Part-time job" 150
+wait 60
+action HELP
+wait 300
+action POCKETS
+wait 150
+log "STEP4 leave shop and go home"
+mash_action TRACK_CAT_NEXT "Buildings" 20
+wait 40
+action TRACK_GO
+wait_speech "acre" 1500
+wait 120
+log "STEP4a walk to the gyroid next to the house door"
+walk_to 60 37 1 7000
+action COORDS
+wait 60
+action READ_FACING
+wait 120
+log "STEP4c talk to the gyroid (no villager met yet)"
+press A
+wait 30
+mash A 60 "Save menu" 6
+wait 60
+action HELP
+wait 300
+log "STEP5 meet a villager"
+mash_action TRACK_CAT_NEXT "Villagers" 20
+wait 20
+action TRACK_GO
+wait_speech "Arrived" 3000
+press A
+wait 30
+mash B 30 "zzzz" 25
+log "STEP5b second try"
+action TRACK_GO
+wait_speech "Arrived" 2000
+press A
+wait 30
+mash B 30 "zzzz" 25
+log "STEP5c third try"
+action TRACK_GO
+wait_speech "Arrived" 2000
+press A
+wait 30
+mash B 30 "zzzz" 25
+log "STEP5d cleanup any open conversation"
+press A
+wait 30
+mash B 30 "zzzz" 25
+press A
+wait 30
+mash B 30 "zzzz" 25
+log "STEP6 back to the gyroid"
+walk_to 60 37 1 7000
+press B
+wait 30
+mash B 30 "zzzz" 10
+walk_to 60 37 1 7000
+action COORDS
+wait 60
+action READ_FACING
+wait 90
+log "STEP6b talk to the gyroid and save"
+press A
+wait 30
+mash A 60 "Save menu" 40
+wait 60
+log "STEP6c save menu"
+mash A 60 "Game saved" 80
+wait 600
+log "STEP6d after save"
+wait 900
+quit

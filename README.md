@@ -8,6 +8,10 @@ This repository does not contain any game assets or assembly whatsoever. An exis
 
 Supported versions: GAFE01_00: Rev 0 (USA)
 
+**Blind and low-vision players:** this port is fully playable with a screen reader (NVDA, JAWS, or Windows
+voices), with sound cues, an object tracker, auto-walk and optional 3D headphone audio. See
+[ACCESSIBILITY.md](ACCESSIBILITY.md).
+
 ## Quick Start (Pre-built Release)
 
 Pre-built releases are available on the [Releases](https://github.com/flyngmt/ACGC-PC-Port/releases) page. No build tools required.
@@ -32,8 +36,11 @@ Only needed if you want to modify the code. Otherwise, use the [pre-built releas
 Open **MSYS2 MINGW32** from your Start menu and install:
 
 ```bash
-pacman -S mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-SDL2 mingw-w64-i686-make
+pacman -S mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-SDL2 mingw-w64-i686-ninja
 ```
+
+(`mingw-w64-i686-make` is no longer in the MSYS2 repositories; `build_pc.sh` uses Ninja when
+`mingw32-make` is not installed.)
 
 ### Build Steps
 

@@ -1,0 +1,16 @@
+# Boot to the title, check the menu is announced, move the cursor, open help, quit.
+log "t1 boot"
+wait 300
+action HELP
+wait 120
+press DOWN 2
+wait 30
+press DOWN 2
+wait 30
+press UP 2
+wait 30
+action REPEAT
+wait 60
+action TIME
+wait 60
+quit

@@ -1,0 +1,35 @@
+# Verify round-1 fixes from the playtest save fixture: diagonal bridge both ways, post office door.
+log "v1 verify from fixture"
+wait 340
+press A
+mash A 60 "acre" 80
+wait 120
+log "BRIDGE south across the diagonal river bridge"
+walk_to 36 40 0 3000
+wait 30
+action COORDS
+wait 40
+log "BRIDGE back north"
+walk_to 38 36 0 3000
+wait 30
+action COORDS
+wait 40
+log "POST OFFICE via tracker"
+mash_action TRACK_CAT_NEXT "Buildings" 12
+wait 10
+mash_action TRACK_NEXT "Post office" 30
+wait 10
+action TRACK_GO
+wait 2400
+action READ_FACING
+wait 60
+log "MAILBOX via tracker"
+mash_action TRACK_CAT_NEXT "Signs" 12
+wait 10
+mash_action TRACK_NEXT "mailbox" 60
+wait 10
+action TRACK_GO
+wait 2400
+action READ_FACING
+wait 60
+quit
