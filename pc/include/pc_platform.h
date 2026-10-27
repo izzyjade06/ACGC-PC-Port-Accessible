@@ -67,6 +67,8 @@ extern SDL_Window*   g_pc_window;
 extern SDL_GLContext  g_pc_gl_context;
 extern int           g_pc_running;
 extern int           g_pc_verbose;
+extern int           g_pc_window_hidden;   /* --hidden: never show the window (automated tests) */
+extern int           g_pc_audio_muted;     /* --mute: silence all audio output (automated tests) */
 extern int           g_pc_frame_limit_override;
 extern int           g_pc_speedhack_enabled;
 extern int           g_pc_time_override;

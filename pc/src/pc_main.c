@@ -10,6 +10,8 @@
 #include "pc_pause_menu.h"
 #include "pc_settings_menu.h"
 #include "pc_profiler.h"
+#include "pc_access.h"
+#include "pc_hrtf.h"
 #include "m_kankyo.h"
 
 /* prefer discrete GPU on laptops */
@@ -24,6 +26,8 @@ int           g_pc_running = 1;
 int           g_pc_frame_limit_override = -1;
 int           g_pc_speedhack_enabled = 0;
 int           g_pc_verbose = 0;
+int           g_pc_window_hidden = 0;
+int           g_pc_audio_muted = 0;
 int           g_pc_time_override = -1; /* -1=system clock, 0-23=override hour */
 int           g_pc_min_override = -1; /* -1=system clock, 0-59=override minute */
 int           g_pc_sec_override = -1; /* -1=system clock, 0-59=override second */
@@ -63,7 +67,8 @@ void pc_platform_init(void) {
 #endif
 
     {
-        Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+        Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE |
+                       (g_pc_window_hidden ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN);
         int win_w = g_pc_settings.window_width;
         int win_h = g_pc_settings.window_height;
         if (g_pc_settings.fullscreen == 1) {
@@ -182,6 +187,10 @@ int pc_platform_poll_events(void) {
                     pc_settings_menu_handle_capture_event(&event);
                     break;
                 }
+                /* Accessibility hotkeys (unbound keys and Ctrl/Alt chords only). */
+                if (pc_access_handle_event(&event)) {
+                    break;
+                }
                 if (event.key.keysym.sym == SDLK_F3 && !event.key.repeat) {
                     pc_speedhack_toggle();
                     break;
@@ -270,6 +279,11 @@ int main(int argc, char* argv[]) {
             printf("  --date M/D[/Y]      Override in-game date (e.g. 7/4, 12/24/2026)\n");
             printf("  --rain [intensity]  Force rainy weather; intensity is light, normal, or heavy\n");
             printf("  --uber-shader       Disable shader specialization (single uber shader)\n");
+            printf("  --access-log        Write everything the accessibility layer speaks to access_log.txt\n");
+            printf("  --access-script F   Play scripted input from file F (implies --access-log)\n");
+            printf("  --access-mute       Log speech without sending it to the screen reader\n");
+            printf("  --hidden            Run without showing the window (automated tests)\n");
+            printf("  --mute              Silence all game and cue audio (automated tests)\n");
             printf("  --help, -h          Show this help message\n");
             return 0;
         } else if (strcmp(argv[i], "--framelimit") == 0) {
@@ -282,6 +296,10 @@ int main(int argc, char* argv[]) {
                 }
                 i++;
             }
+        } else if (strcmp(argv[i], "--hidden") == 0) {
+            g_pc_window_hidden = 1;
+        } else if (strcmp(argv[i], "--mute") == 0) {
+            g_pc_audio_muted = 1;
         } else if (strcmp(argv[i], "--no-framelimit") == 0) {
             g_pc_frame_limit_override = 0;
         } else if (strcmp(argv[i], "--uber-shader") == 0) {
@@ -330,6 +348,8 @@ int main(int argc, char* argv[]) {
             }
         }
     }
+
+    pc_access_parse_args(argc, argv);
 
     /* Redirect stdout/stderr to NUL unless verbose — unbuffered terminal writes
      * are extremely slow on Windows and tank FPS. */
@@ -383,6 +403,8 @@ int main(int argc, char* argv[]) {
     pc_settings_load();
     pc_keybindings_load();
     pc_platform_init();
+    pc_access_init();   /* screen reader speech + cues, before anything can fail */
+    pc_hrtf_init();     /* optional Steam Audio HRTF; no-op unless hrtf=1 */
     pc_disc_init();
     if (!pc_assets_init()) {
         const char* msg =
@@ -390,8 +412,10 @@ int main(int argc, char* argv[]) {
             "Animal Crossing needs the original GameCube ROM to run.\n"
             "Place a disc image (.iso, .gcm, or .ciso) to the \"rom\" subfolder.";
         fprintf(stderr, "[PC] %s\n", msg);
+        pc_access_speak("No game data found. Place an Animal Crossing disc image in the rom folder next to the game.", 1);
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
                                  "Animal Crossing - Missing ROM", msg, g_pc_window);
+        pc_access_shutdown();
         pc_platform_shutdown();
         return 1;
     }
@@ -399,6 +423,7 @@ int main(int argc, char* argv[]) {
     ac_entry();                         /* sets HotStartEntry = &entry */
     boot_main(argc, (const char**)argv); /* full init → HotStartEntry → game loop */
 
+    pc_access_shutdown();
     pc_disc_shutdown();
     pc_platform_shutdown();
     return 0;

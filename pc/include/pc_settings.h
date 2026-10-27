@@ -21,6 +21,25 @@ typedef struct {
     int master_volume;    /* Applied at the PC audio output, 0-100 (default 100) */
     int stick_deadzone;   /* Gamepad main stick deadzone, percent 0-40 (default 12) */
     int cstick_deadzone;  /* Gamepad C-stick deadzone, percent 0-40 (default 12) */
+
+    /* Accessibility (screen reader layer, pc_access_*.c) */
+    int access_speech;          /* 1=speak through the screen reader / TTS (Prism), 0=off */
+    int access_cue_volume;      /* accessibility sound cue volume 0-100 (default 80) */
+    int access_facing_read;     /* 1=announce the tile in front of the player automatically */
+    int access_beacons;         /* 1=periodic radar pings for nearby objects */
+    int access_step_mode;       /* 1=movement keys step one tile at a time */
+    int access_verbosity;       /* 0=terse, 1=normal, 2=verbose */
+    int access_interrupt_dialog;/* 1=a new dialogue page interrupts speech, 0=queue */
+    int access_fishing_assist;  /* 0=cue only, 1=longer bite window, 2=auto-hook */
+    int access_spoilers;        /* 1=reveal hidden info (buried item types, tree contents) */
+    int access_log;             /* 1=write access_log.txt with everything spoken */
+
+    /* Optional HRTF spatial audio for the whole game (Steam Audio, phonon.dll) */
+    int hrtf;                   /* 0=normal stereo (default), 1=HRTF binaural */
+    int hrtf_virtual_speakers;  /* 1=music/UI through virtual front speakers when hrtf=1 */
+    int hrtf_volume;            /* HRTF source gain percent 0-200 (default 100) */
+    int hrtf_elevation;         /* percent of real elevation applied 0-100 (default 30) */
+    int hrtf_interpolation;     /* 0=nearest, 1=bilinear (default) */
 } PCSettings;
 
 extern PCSettings g_pc_settings;

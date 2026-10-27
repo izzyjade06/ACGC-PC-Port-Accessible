@@ -20,9 +20,59 @@ PCSettings g_pc_settings = {
     .master_volume = 100,
     .stick_deadzone = 12,
     .cstick_deadzone = 12,
+    .access_speech = 1,
+    .access_cue_volume = 80,
+    .access_facing_read = 1,
+    .access_beacons = 0,
+    .access_step_mode = 0,
+    .access_verbosity = 1,
+    .access_interrupt_dialog = 1,
+    .access_fishing_assist = 0,
+    .access_spoilers = 0,
+    .access_log = 0,
+    .hrtf = 0,
+    .hrtf_virtual_speakers = 1,
+    .hrtf_volume = 100,
+    .hrtf_elevation = 30,
+    .hrtf_interpolation = 1,
 };
 
 static const char* SETTINGS_FILE = "settings.ini";
+
+#define ACCESS_SETTINGS_DEFAULTS \
+    "[Accessibility]\n" \
+    "# Speak through your screen reader or system voice (Prism): 0 = off, 1 = on\n" \
+    "access_speech = 1\n" \
+    "# Accessibility sound cue volume (0-100)\n" \
+    "access_cue_volume = 80\n" \
+    "# Announce the tile in front of you automatically: 0 = off, 1 = on\n" \
+    "access_facing_read = 1\n" \
+    "# Radar pings for nearby objects: 0 = off, 1 = on\n" \
+    "access_beacons = 0\n" \
+    "# Step movement (one tile per key press): 0 = off, 1 = on\n" \
+    "access_step_mode = 0\n" \
+    "# Verbosity: 0 = terse, 1 = normal, 2 = verbose\n" \
+    "access_verbosity = 1\n" \
+    "# New dialogue pages interrupt speech: 0 = queue, 1 = interrupt\n" \
+    "access_interrupt_dialog = 1\n" \
+    "# Fishing assist: 0 = sound cue only, 1 = longer bite window, 2 = auto-hook\n" \
+    "access_fishing_assist = 0\n" \
+    "# Reveal hidden information (buried item types, tree contents): 0 = off, 1 = on\n" \
+    "access_spoilers = 0\n" \
+    "# Write everything spoken to access_log.txt: 0 = off, 1 = on\n" \
+    "access_log = 0\n" \
+    "\n" \
+    "[HRTF]\n" \
+    "# 3D headphone audio for the whole game (Steam Audio, needs phonon.dll): 0 = off, 1 = on\n" \
+    "hrtf = 0\n" \
+    "# With HRTF on, play music and menu sounds through virtual front speakers: 0 = off, 1 = on\n" \
+    "hrtf_virtual_speakers = 1\n" \
+    "# HRTF source volume as a percentage (0-200)\n" \
+    "hrtf_volume = 100\n" \
+    "# How much height (above/below) is applied, percent (0-100)\n" \
+    "hrtf_elevation = 30\n" \
+    "# Direction interpolation: 0 = nearest, 1 = bilinear (smoother)\n" \
+    "hrtf_interpolation = 1\n"
 
 static const char* DEFAULT_SETTINGS =
     "[Graphics]\n"
@@ -69,7 +119,9 @@ static const char* DEFAULT_SETTINGS =
     "[Input]\n"
     "# Gamepad stick deadzones as a percentage (0-40)\n"
     "stick_deadzone = 12\n"
-    "cstick_deadzone = 12\n";
+    "cstick_deadzone = 12\n"
+    "\n"
+    ACCESS_SETTINGS_DEFAULTS;
 
 static const char* skip_ws(const char* s) {
     while (*s == ' ' || *s == '\t') s++;
@@ -120,6 +172,36 @@ static void apply_setting(const char* key, const char* value) {
         if (val >= 0 && val <= 40) g_pc_settings.stick_deadzone = val;
     } else if (strcmp(key, "cstick_deadzone") == 0) {
         if (val >= 0 && val <= 40) g_pc_settings.cstick_deadzone = val;
+    } else if (strcmp(key, "access_speech") == 0) {
+        if (val == 0 || val == 1) g_pc_settings.access_speech = val;
+    } else if (strcmp(key, "access_cue_volume") == 0) {
+        if (val >= 0 && val <= 100) g_pc_settings.access_cue_volume = val;
+    } else if (strcmp(key, "access_facing_read") == 0) {
+        if (val == 0 || val == 1) g_pc_settings.access_facing_read = val;
+    } else if (strcmp(key, "access_beacons") == 0) {
+        if (val == 0 || val == 1) g_pc_settings.access_beacons = val;
+    } else if (strcmp(key, "access_step_mode") == 0) {
+        if (val == 0 || val == 1) g_pc_settings.access_step_mode = val;
+    } else if (strcmp(key, "access_verbosity") == 0) {
+        if (val >= 0 && val <= 2) g_pc_settings.access_verbosity = val;
+    } else if (strcmp(key, "access_interrupt_dialog") == 0) {
+        if (val == 0 || val == 1) g_pc_settings.access_interrupt_dialog = val;
+    } else if (strcmp(key, "access_fishing_assist") == 0) {
+        if (val >= 0 && val <= 2) g_pc_settings.access_fishing_assist = val;
+    } else if (strcmp(key, "access_spoilers") == 0) {
+        if (val == 0 || val == 1) g_pc_settings.access_spoilers = val;
+    } else if (strcmp(key, "access_log") == 0) {
+        if (val == 0 || val == 1) g_pc_settings.access_log = val;
+    } else if (strcmp(key, "hrtf") == 0) {
+        if (val == 0 || val == 1) g_pc_settings.hrtf = val;
+    } else if (strcmp(key, "hrtf_virtual_speakers") == 0) {
+        if (val == 0 || val == 1) g_pc_settings.hrtf_virtual_speakers = val;
+    } else if (strcmp(key, "hrtf_volume") == 0) {
+        if (val >= 0 && val <= 200) g_pc_settings.hrtf_volume = val;
+    } else if (strcmp(key, "hrtf_elevation") == 0) {
+        if (val >= 0 && val <= 100) g_pc_settings.hrtf_elevation = val;
+    } else if (strcmp(key, "hrtf_interpolation") == 0) {
+        if (val == 0 || val == 1) g_pc_settings.hrtf_interpolation = val;
     }
 }
 
@@ -208,6 +290,40 @@ void pc_settings_save(void) {
     fprintf(f, "# Gamepad stick deadzones as a percentage (0-40)\n");
     fprintf(f, "stick_deadzone = %d\n", g_pc_settings.stick_deadzone);
     fprintf(f, "cstick_deadzone = %d\n", g_pc_settings.cstick_deadzone);
+    fprintf(f, "\n");
+    fprintf(f, "[Accessibility]\n");
+    fprintf(f, "# Speak through your screen reader or system voice (Prism): 0 = off, 1 = on\n");
+    fprintf(f, "access_speech = %d\n", g_pc_settings.access_speech);
+    fprintf(f, "# Accessibility sound cue volume (0-100)\n");
+    fprintf(f, "access_cue_volume = %d\n", g_pc_settings.access_cue_volume);
+    fprintf(f, "# Announce the tile in front of you automatically: 0 = off, 1 = on\n");
+    fprintf(f, "access_facing_read = %d\n", g_pc_settings.access_facing_read);
+    fprintf(f, "# Radar pings for nearby objects: 0 = off, 1 = on\n");
+    fprintf(f, "access_beacons = %d\n", g_pc_settings.access_beacons);
+    fprintf(f, "# Step movement (one tile per key press): 0 = off, 1 = on\n");
+    fprintf(f, "access_step_mode = %d\n", g_pc_settings.access_step_mode);
+    fprintf(f, "# Verbosity: 0 = terse, 1 = normal, 2 = verbose\n");
+    fprintf(f, "access_verbosity = %d\n", g_pc_settings.access_verbosity);
+    fprintf(f, "# New dialogue pages interrupt speech: 0 = queue, 1 = interrupt\n");
+    fprintf(f, "access_interrupt_dialog = %d\n", g_pc_settings.access_interrupt_dialog);
+    fprintf(f, "# Fishing assist: 0 = sound cue only, 1 = longer bite window, 2 = auto-hook\n");
+    fprintf(f, "access_fishing_assist = %d\n", g_pc_settings.access_fishing_assist);
+    fprintf(f, "# Reveal hidden information (buried item types, tree contents): 0 = off, 1 = on\n");
+    fprintf(f, "access_spoilers = %d\n", g_pc_settings.access_spoilers);
+    fprintf(f, "# Write everything spoken to access_log.txt: 0 = off, 1 = on\n");
+    fprintf(f, "access_log = %d\n", g_pc_settings.access_log);
+    fprintf(f, "\n");
+    fprintf(f, "[HRTF]\n");
+    fprintf(f, "# 3D headphone audio for the whole game (Steam Audio, needs phonon.dll): 0 = off, 1 = on\n");
+    fprintf(f, "hrtf = %d\n", g_pc_settings.hrtf);
+    fprintf(f, "# With HRTF on, play music and menu sounds through virtual front speakers: 0 = off, 1 = on\n");
+    fprintf(f, "hrtf_virtual_speakers = %d\n", g_pc_settings.hrtf_virtual_speakers);
+    fprintf(f, "# HRTF source volume as a percentage (0-200)\n");
+    fprintf(f, "hrtf_volume = %d\n", g_pc_settings.hrtf_volume);
+    fprintf(f, "# How much height (above/below) is applied, percent (0-100)\n");
+    fprintf(f, "hrtf_elevation = %d\n", g_pc_settings.hrtf_elevation);
+    fprintf(f, "# Direction interpolation: 0 = nearest, 1 = bilinear (smoother)\n");
+    fprintf(f, "hrtf_interpolation = %d\n", g_pc_settings.hrtf_interpolation);
     fclose(f);
     printf("[Settings] Saved %s\n", SETTINGS_FILE);
 }

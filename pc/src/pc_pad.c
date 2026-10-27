@@ -3,6 +3,7 @@
 #include "pc_typing.h"
 #include "pc_keybindings.h"
 #include "pc_settings.h"
+#include "pc_access.h"
 #include <dolphin/pad.h>
 
 /* analog stick constants */
@@ -61,7 +62,8 @@ u32 PADRead(PADStatus* status) {
     s8 cstickX = 0, cstickY = 0;
 
     /* Suppress keyboard-to-button mapping when typing into the in-game text editor */
-    if (!(g_pc_typing_mode && g_pc_editor_active)) {
+    /* ...and while an accessibility chord modifier (Ctrl/Alt) is held */
+    if (!(g_pc_typing_mode && g_pc_editor_active) && !pc_access_keyboard_layer_active()) {
         /* helper: check if a PCInputCode is currently pressed */
         #define INPUT_PRESSED(code) \
             (((code) & PC_INPUT_MOUSE_BIT) \
@@ -171,10 +173,16 @@ u32 PADRead(PADStatus* status) {
     status[0].substickY = cstickY;
     status[0].err = 0; /* PAD_ERR_NONE */
 
+    /* accessibility: auto-walk / scripted input / assists (idempotent per frame) */
+    pc_access_filter_pad(&status[0]);
+
     return PAD_CHAN0_BIT; /* Controller 1 connected */
 }
 
 void PADControlMotor(s32 chan, u32 command) {
+    if (chan == 0) {
+        pc_access_on_rumble(command == 1); /* fish bites etc. are rumble-only in the original */
+    }
     if (g_controller && chan == 0) {
         u16 intensity = (command == 1) ? 0xFFFF : 0;
         SDL_GameControllerRumble(g_controller, intensity, intensity, RUMBLE_DURATION_MS);
