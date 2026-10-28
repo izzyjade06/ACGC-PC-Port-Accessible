@@ -3,6 +3,7 @@ log "v1 verify from fixture"
 wait 340
 press A
 mash A 60 "acre" 80
+wait_speech "part-time job" 600
 wait 120
 log "BRIDGE south across the diagonal river bridge"
 walk_to 36 40 0 3000

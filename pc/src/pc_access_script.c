@@ -18,6 +18,9 @@
  *   log "text"                   write a marker into access_log.txt
  *   walk_to X Z [ADJ] [N]        start an auto-walk to unit X,Z (ADJ=1: stop next to it) and wait
  *                                until it ends (at most N frames, default 3600); logs the result
+ *   give ITEM [COUNT]            put item ITEM (hex like 0x2203 or decimal, see m_name_table.h)
+ *                                into free pocket slots, COUNT times (test setup only)
+ *   bells N                      set the wallet to N Bells (test setup only)
  *   plan_test [N]                plan (and immediately cancel) auto-walks to up to N far units the
  *                                walking-distance flood calls reachable; logs every disagreement
  *   dump_map                     write the current field's walkability, reachability from the
@@ -30,6 +33,8 @@
 #include <dolphin/pad.h>
 #include "m_field_info.h"
 #include "m_collision_bg.h"
+#include "m_common_data.h"
+#include "m_private.h"
 
 #define MAX_LINES 1024
 #define LINE_LEN 192
@@ -427,6 +432,22 @@ void pca_script_update(const PCAFrame* f) {
             }
             s_wait = 2;
             return;
+        } else if (strcmp(cmd, "give") == 0) {
+            Private_c* pr = Common_Get(now_private);
+            char* end = NULL;
+            unsigned long item = strtoul(p, &end, 0);
+            int count = end ? atoi(end) : 0;
+            if (count < 1) count = 1;
+            for (int i = 0; i < count && pr != NULL; i++) {
+                int slot = mPr_SetFreePossessionItem(pr, (mActor_name_t)item, mPr_ITEM_COND_NORMAL);
+                pca_log("SCRIPT give 0x%04lX -> pocket slot %d", item, slot);
+            }
+        } else if (strcmp(cmd, "bells") == 0) {
+            Private_c* pr = Common_Get(now_private);
+            if (pr != NULL) {
+                pr->inventory.wallet = (u32)strtoul(p, NULL, 0);
+                pca_log("SCRIPT bells %u", (unsigned)pr->inventory.wallet);
+            }
         } else if (strcmp(cmd, "plan_test") == 0) {
             plan_test(atoi(p) > 0 ? atoi(p) : 40);
         } else if (strcmp(cmd, "dump_map") == 0) {
