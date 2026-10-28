@@ -1,0 +1,94 @@
+Sources of the speech libraries in this folder
+==============================================
+
+Built and collected by pc/tools/build_prism_linux_x86.sh in the game
+repository, in Ubuntu 22.04 with gcc-14 (Ubuntu 14.3.0-12ubuntu1~22~ppa2) 14.3.0.
+
+libprism.so
+  Prism v0.18.3, MPL-2.0 (LICENSE-PRISM.txt, NOTICE-PRISM.txt,
+  LICENSE-PRISM-THIRDPARTY.txt). Speech Dispatcher backend only.
+  Source: https://github.com/ethindp/prism/tree/v0.18.3
+    (commit 94329ebeccbaee7f70b3494a290c9dfaac0184ee)
+  Modified: source/backends/speech_dispatcher.cpp, by the patch at the end
+  of this file (pc/tools/prism-speechd-cancel.patch in the game repository).
+  Nothing else in Prism is changed.
+
+libspeechd.so.2
+  From the Ubuntu 22.04 i386 package libspeechd2 0.11.1-1ubuntu3
+  (source package speech-dispatcher 0.11.1-1ubuntu3). LGPL-2.1+ (COPYING-libspeechd.txt, LICENSE-LGPL-2.1.txt).
+  Source: https://launchpad.net/ubuntu/+source/speech-dispatcher/0.11.1-1ubuntu3
+    or, on Ubuntu 22.04 with deb-src enabled: apt-get source speech-dispatcher=0.11.1-1ubuntu3
+  Changed after packaging: patchelf 0.14.3-1 set its RUNPATH to $ORIGIN (no code changes).
+
+libglib-2.0.so.0
+  From the Ubuntu 22.04 i386 package libglib2.0-0 2.72.4-0ubuntu2.10
+  (source package glib2.0 2.72.4-0ubuntu2.10). LGPL-2.1+ (COPYING-glib.txt, LICENSE-LGPL-2.1.txt).
+  Source: https://launchpad.net/ubuntu/+source/glib2.0/2.72.4-0ubuntu2.10
+    or, on Ubuntu 22.04 with deb-src enabled: apt-get source glib2.0=2.72.4-0ubuntu2.10
+  Changed after packaging: patchelf 0.14.3-1 set its RUNPATH to $ORIGIN (no code changes).
+
+libpcre.so.3
+  From the Ubuntu 22.04 i386 package libpcre3 2:8.39-13ubuntu0.22.04.1
+  (source package pcre3 2:8.39-13ubuntu0.22.04.1). BSD (COPYING-pcre.txt).
+  Source: https://launchpad.net/ubuntu/+source/pcre3/2:8.39-13ubuntu0.22.04.1
+    or, on Ubuntu 22.04 with deb-src enabled: apt-get source pcre3=2:8.39-13ubuntu0.22.04.1
+  Unchanged.
+
+These three are ordinary shared libraries: any compatible build of the same
+libraries (for example the distribution 32-bit packages) can replace them.
+
+
+The patch applied to Prism
+==========================
+
+Speech Dispatcher backend: drop queued speech on interrupt and stop.
+
+Applied to Prism v0.18.3 (https://github.com/ethindp/prism) by
+build_prism_linux_x86.sh before it builds the vendored linux-x86/libprism.so.
+This file is under the MPL-2.0, like the file it changes.
+
+Upstream speak(interrupt = true) and stop() call spd_stop(), which is SSIP
+"STOP self": it ends only the message being spoken, so every message queued
+behind it still plays (before the interrupting one, in speak's case).
+spd_cancel() ("CANCEL self") ends the current message and discards the
+queue, which is what the other backends do (NVDA cancelSpeech, SAPI
+SPF_PURGEBEFORESPEAK). spd_stop() is then unused, so it is no longer bound.
+
+--- a/source/backends/speech_dispatcher.cpp
++++ b/source/backends/speech_dispatcher.cpp
+@@ -39,7 +39,7 @@
+   decltype(&::spd_open2) spd_open2;
+   decltype(&::spd_close) spd_close;
+   decltype(&::spd_get_output_module) spd_get_output_module;
+-  decltype(&::spd_stop) spd_stop;
++  decltype(&::spd_cancel) spd_cancel;
+   decltype(&::spd_say) spd_say;
+   decltype(&::spd_pause) spd_pause;
+   decltype(&::spd_resume) spd_resume;
+@@ -72,7 +72,7 @@
+       library.bind(api.spd_open2, "spd_open2") &&
+       library.bind(api.spd_close, "spd_close") &&
+       library.bind(api.spd_get_output_module, "spd_get_output_module") &&
+-      library.bind(api.spd_stop, "spd_stop") &&
++      library.bind(api.spd_cancel, "spd_cancel") &&
+       library.bind(api.spd_say, "spd_say") &&
+       library.bind(api.spd_pause, "spd_pause") &&
+       library.bind(api.spd_resume, "spd_resume") &&
+@@ -263,7 +263,7 @@
+       return std::unexpected(BackendError::NotInitialized);
+     std::shared_lock sl(state_lock);
+     if (interrupt) {
+-      if (sd->spd_stop(conn) != 0)
++      if (sd->spd_cancel(conn) != 0)
+         return std::unexpected(BackendError::InternalBackendError);
+       paused.clear();
+     }
+@@ -281,7 +281,7 @@
+     if (!initialized.test() || conn == nullptr)
+       return std::unexpected(BackendError::NotInitialized);
+     std::shared_lock sl(state_lock);
+-    if (const auto res = sd->spd_stop(conn); res != 0)
++    if (const auto res = sd->spd_cancel(conn); res != 0)
+       return std::unexpected(BackendError::InternalBackendError);
+     paused.clear();
+     return {};

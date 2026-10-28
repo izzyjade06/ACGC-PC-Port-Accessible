@@ -11,3 +11,8 @@ This project uses code from other projects. Specifically:
 * Prism uses the `{fmt}` library, by Victor Zverovich and `{fmt}` contributors, for string formatting and the like. That code is licensed under the  MIT license.
 
 All licenses may be found under the LICENSES directory.
+
+---
+Added by this game (not part of Prism's own NOTICE):
+* Prism's source code: https://github.com/ethindp/prism, tag v0.18.3 (commit 94329ebeccbaee7f70b3494a290c9dfaac0184ee). prism.dll and libprism.so are built from it. libprism.so (Linux) has one modified file, source/backends/speech_dispatcher.cpp; the patch is reproduced in SOURCES.txt next to libprism.so and is pc/tools/prism-speechd-cancel.patch in the game's source.
+* The LICENSES directory mentioned above is not shipped; the texts that apply to prism.dll and libprism.so are in LICENSE-PRISM-THIRDPARTY.txt.
