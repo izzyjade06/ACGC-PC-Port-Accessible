@@ -234,7 +234,14 @@ void LCDisable(void) {}
 /* --- Init --- */
 void OSInit(void) {
     if (!arena_memory) {
+#ifdef _WIN32
         arena_memory = (u8*)malloc(PC_MAIN_MEMORY_SIZE);
+#else
+        /* 32-byte aligned like GC main memory: JW_Init leaves only 0xD0 bytes
+         * of the arena for heap headers and OSRoundUp32B() waste, and glibc's
+         * large malloc returns page + 16 (the system heap then fails). */
+        arena_memory = (u8*)aligned_alloc(32, PC_MAIN_MEMORY_SIZE);
+#endif
         if (!arena_memory) {
             fprintf(stderr, "Failed to allocate main memory arena\n");
             exit(1);

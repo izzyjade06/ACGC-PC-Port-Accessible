@@ -1,9 +1,10 @@
 /* pc_hrtf.h - Optional HRTF (binaural 3D) audio for the whole game via Steam Audio.
  *
- * Off by default (settings.ini hrtf=0). phonon.dll is loaded only when the
- * option is enabled; if it is missing or fails, the game keeps normal stereo.
- * Builds without pc/lib/steamaudio/phonon.h (or off Windows) get a stub that
- * always reports 3D audio as unavailable.
+ * Off by default (settings.ini hrtf=0). Steam Audio (PC_HRTF_LIB_NAME next to
+ * the executable) is loaded only when the option is enabled; if it is missing
+ * or fails, the game keeps normal stereo. Builds without
+ * pc/lib/steamaudio/phonon.h get a stub that always reports 3D audio as
+ * unavailable.
  *
  * Two render paths share one Steam Audio context:
  *   - game audio: per-voice binaural rendering inside the jaudio_NES mixer
@@ -25,11 +26,18 @@
 extern "C" {
 #endif
 
-void pc_hrtf_init(void);          /* startup: loads phonon.dll only if g_pc_settings.hrtf */
+/* Steam Audio runtime file name (also used in messages and settings.ini). */
+#ifdef _WIN32
+#define PC_HRTF_LIB_NAME "phonon.dll"
+#else
+#define PC_HRTF_LIB_NAME "libphonon.so"
+#endif
+
+void pc_hrtf_init(void);          /* startup: loads Steam Audio only if g_pc_settings.hrtf */
 void pc_hrtf_shutdown(void);      /* after the audio producer thread has stopped */
 int  pc_hrtf_set_enabled(int on); /* runtime toggle; returns the resulting state (0 if unavailable) */
 int  pc_hrtf_active(void);        /* game-audio HRTF currently rendering */
-int  pc_hrtf_available(void);     /* phonon.dll loaded and HRTF created */
+int  pc_hrtf_available(void);     /* Steam Audio loaded and HRTF created */
 const char* pc_hrtf_status_text(void); /* human readable reason when unavailable */
 
 /* Cue path (pc_access_audio.c). Direction in listener space: +x right,

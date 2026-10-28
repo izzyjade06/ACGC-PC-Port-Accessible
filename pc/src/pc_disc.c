@@ -6,10 +6,30 @@
 #include <string.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#undef near
+#undef far
+#endif
 #include "types.h"
 #include "pc_disc.h"
 
 extern int g_pc_verbose;
+
+/* fopen for UTF-8 paths (a picked file can be anywhere, e.g. a non-ASCII user folder) */
+static FILE* disc_fopen(const char* path, const char* mode) {
+#ifdef _WIN32
+    wchar_t wpath[1024], wmode[8];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024) > 0 &&
+        MultiByteToWideChar(CP_UTF8, 0, mode, -1, wmode, 8) > 0) {
+        return _wfopen(wpath, wmode);
+    }
+#endif
+    return fopen(path, mode);
+}
 
 /* ---- endian helpers ---- */
 static u32 be32(const u8* p) {
@@ -55,7 +75,7 @@ static int disc_open(DiscFile* df, const char* path) {
     u8 hdr[CISO_HDR_SIZE];
 
     memset(df, 0, sizeof(*df));
-    df->fp = fopen(path, "rb");
+    df->fp = disc_fopen(path, "rb");
     if (!df->fp) return 0;
 
     /* try CISO */
@@ -285,10 +305,15 @@ static int str_ends_ci(const char* s, const char* suffix) {
     return 1;
 }
 
+static char s_rejected[600];
+
+/* First disc image in ., orig/ or rom/ that is Animal Crossing (USA); other images are
+ * skipped, and the first one skipped is remembered for the missing-disc message. */
 static int find_disc_image(char* out_path, int out_sz) {
     static const char* dirs[] = { ".", "orig", "rom", NULL };
     int d;
 
+    s_rejected[0] = '\0';
     for (d = 0; dirs[d]; d++) {
         DIR* dp = opendir(dirs[d]);
         struct dirent* ent;
@@ -297,17 +322,126 @@ static int find_disc_image(char* out_path, int out_sz) {
             if (str_ends_ci(ent->d_name, ".ciso") ||
                 str_ends_ci(ent->d_name, ".iso")  ||
                 str_ends_ci(ent->d_name, ".gcm")) {
+                char why[256];
                 if (strcmp(dirs[d], ".") == 0)
                     snprintf(out_path, out_sz, "%s", ent->d_name);
                 else
                     snprintf(out_path, out_sz, "%s/%s", dirs[d], ent->d_name);
-                closedir(dp);
-                return 1;
+                if (pc_disc_check_image(out_path, why, sizeof(why))) {
+                    closedir(dp);
+                    return 1;
+                }
+                if (g_pc_verbose) printf("[PC] Skipping %s: it %s\n", out_path, why);
+                if (!s_rejected[0]) snprintf(s_rejected, sizeof(s_rejected), "%s %s", out_path, why);
             }
         }
         closedir(dp);
     }
     return 0;
+}
+
+static const char* region_name(u8 c) {
+    switch (c) {
+        case 'J': return "Japanese";
+        case 'P': return "European";
+        case 'U': return "Australian";
+        default:  return "other";
+    }
+}
+
+int pc_disc_check_image(const char* path, char* why, int why_size) {
+    DiscFile df;
+    u8 hdr[0x60];
+    char title[65];
+    int i, ok = 0;
+
+    if (!disc_open(&df, path)) {
+        snprintf(why, why_size, "could not be opened");
+        return 0;
+    }
+    if (!gcm_verify(&df)) {
+        snprintf(why, why_size, "is not a GameCube disc image");
+    } else {
+        disc_read(&df, 0, hdr, sizeof(hdr));
+        /* game name at 0x20; keep printable ASCII only */
+        for (i = 0; i < 64 && hdr[0x20 + i] >= 0x20 && hdr[0x20 + i] < 0x7F; i++) {
+            title[i] = (char)hdr[0x20 + i];
+        }
+        title[i] = '\0';
+        if (memcmp(hdr, "GAFE01", 6) == 0 && hdr[7] == 0) {
+            ok = 1;
+        } else if (memcmp(hdr, "GAFE01", 6) == 0) {
+            snprintf(why, why_size, "is Animal Crossing (USA) revision %d; this port needs revision 0", hdr[7]);
+        } else if (memcmp(hdr, "GAF", 3) == 0) {
+            snprintf(why, why_size, "is the %s version of Animal Crossing (%.6s); this port needs the USA version",
+                     region_name(hdr[3]), (const char*)hdr);
+        } else {
+            snprintf(why, why_size, "is a different GameCube game: %s (%.6s)", title[0] ? title : "unnamed",
+                     (const char*)hdr);
+        }
+    }
+    disc_close(&df);
+    return ok;
+}
+
+const char* pc_disc_rejected(void) {
+    return s_rejected;
+}
+
+int pc_disc_import(const char* path, void (*progress)(void), char* why, int why_size) {
+    static const char* exts[] = { ".ciso", ".gcm", ".iso" };
+    const char* ext = ".iso";
+    const char* part = "rom/import.part";
+    char dest[64];
+    FILE* in;
+    FILE* out;
+    char* buf;
+    size_t n;
+    int i, err = 0;
+
+    if (!pc_disc_check_image(path, why, why_size)) return 0;
+    for (i = 0; i < 3; i++) {
+        if (str_ends_ci(path, exts[i])) ext = exts[i];
+    }
+    snprintf(dest, sizeof(dest), "rom/Animal Crossing (USA)%s", ext);
+#ifdef _WIN32
+    _mkdir("rom");
+#else
+    mkdir("rom", 0755);
+#endif
+    in = disc_fopen(path, "rb");
+    out = fopen(part, "wb");
+    buf = (char*)malloc(1 << 20);
+    if (!in || !out || !buf) {
+        err = 1;
+    } else {
+        while ((n = fread(buf, 1, 1 << 20, in)) > 0) {
+            if (fwrite(buf, 1, n, out) != n) {
+                err = 1;
+                break;
+            }
+            if (progress) progress();
+        }
+        if (ferror(in)) err = 1;
+    }
+    free(buf);
+    if (in) fclose(in);
+    if (out && fclose(out) != 0) err = 1;
+    if (!err) {
+        remove(dest);
+        err = rename(part, dest) != 0;
+    }
+    if (err) {
+        remove(part);
+        snprintf(why, why_size, "could not be copied into the rom folder; check that the disk has room");
+        return 0;
+    }
+    if (!pc_disc_check_image(dest, why, why_size)) {
+        remove(dest);
+        return 0;
+    }
+    if (g_pc_verbose) printf("[PC] Imported %s as %s\n", path, dest);
+    return 1;
 }
 
 /* ---- public API ---- */

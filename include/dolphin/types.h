@@ -1,17 +1,28 @@
 #ifndef _DOLPHIN_TYPES_H_
 #define _DOLPHIN_TYPES_H_
 
+/* 32-bit Linux puts 64-bit struct members on 4-byte boundaries; the game's
+ * structures (saves included) need the 8-byte alignment the GameCube and
+ * Windows use, or Save_t and everything after its first u64 shift. */
+#ifndef PC_ALIGN64
+#if defined(TARGET_PC) && defined(__i386__) && !defined(_WIN32)
+#define PC_ALIGN64 __attribute__((aligned(8)))
+#else
+#define PC_ALIGN64
+#endif
+#endif
+
 typedef signed   char          s8;
 typedef unsigned char          u8;
 typedef signed   short int     s16;
 typedef unsigned short int     u16;
 typedef signed   long          s32;
 typedef unsigned long          u32;
-typedef signed   long long int s64;
-typedef unsigned long long int u64;
+typedef signed   long long int s64 PC_ALIGN64;
+typedef unsigned long long int u64 PC_ALIGN64;
 
 typedef float  f32;
-typedef double f64;
+typedef double f64 PC_ALIGN64;
 
 typedef char *Ptr;
 #ifndef TARGET_PC

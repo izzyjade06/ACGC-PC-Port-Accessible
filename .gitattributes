@@ -7,6 +7,8 @@
 # Enforce platform-specific encodings
 *.bat  text eol=crlf
 *.sh   text eol=lf
+Dockerfile text eol=lf
+*.patch text eol=lf
 *.sha1 text eol=lf
 
 # decomp-toolkit writes files with LF

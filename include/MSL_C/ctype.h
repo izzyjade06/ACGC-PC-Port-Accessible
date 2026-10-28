@@ -1,5 +1,6 @@
-#ifndef _CTYPE_H
-#define _CTYPE_H
+/* not _CTYPE_H: that is glibc's own guard, and <ctype.h> below would be skipped */
+#ifndef _MSL_CTYPE_H
+#define _MSL_CTYPE_H
 
 #ifdef TARGET_PC
 #include <ctype.h> // Conflicts can happen otherwise in certain compiler versions
@@ -48,4 +49,4 @@ inline int _toupper(int c) {
 }
 #endif
 #endif /* !TARGET_PC */
-#endif /* _CTYPE_H */
+#endif /* _MSL_CTYPE_H */

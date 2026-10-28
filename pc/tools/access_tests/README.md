@@ -12,6 +12,19 @@ cd /path/to/testrun
 /path/to/AnimalCrossing.exe --hidden --mute --access-mute --access-script /path/to/t8_regress.txt
 ```
 
+The Linux build runs the same scripts headless in Docker (Xvfb, software OpenGL, a PulseAudio null sink
+and Speech Dispatcher, so nothing reaches your speakers). Put the script in the test folder; `shaders/`
+is copied there automatically:
+
+```bash
+pc/tools/linux/docker_run.sh /path/to/testrun --verbose --access-script t8_regress.txt
+```
+
+Natively on Linux, a test folder without its own `rom/` makes the game switch to the executable's folder
+(where `access_log.txt`, `save/` and `settings.ini` then go). A relative `--access-script` path is still
+read from the folder you started in, but the safe setup is the same as on Windows: a test folder with its
+own `rom/`, or an absolute script path.
+
 Use the normal frame limit (not `--no-framelimit`): dialogue runs in real time, so frame-based
 waits break when the game runs uncapped. Prefer `wait_speech` / `mash ... "text"` over fixed waits.
 

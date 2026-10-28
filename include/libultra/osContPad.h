@@ -50,7 +50,9 @@ extern "C" {
 #define CONT_ERR_VOICE_NO_RESPONSE 15
 
 #ifdef TARGET_PC
-/* 'errno' is a macro on PC (from <errno.h>), rename the struct member */
+/* 'errno' is a macro on PC (from <errno.h>), rename the struct member.
+ * Include it first so a later #include cannot define the macro again. */
+#include <errno.h>
 #ifdef errno
 #undef errno
 #endif
@@ -66,8 +68,6 @@ typedef struct {
     /* 0x03 */ s8 stick_y;
     /* 0x04 */ u8 errno;
 } OSContPad;
-/* Restore errno macro */
-#include <errno.h>
 #else
 
 typedef struct {

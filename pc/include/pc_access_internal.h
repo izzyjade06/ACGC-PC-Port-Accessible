@@ -194,6 +194,10 @@ int  pca_ambient_paused(void);
 /* Context re-read support: modules register what C (READ_CONTEXT) should say. */
 void pca_set_context_text(const char* utf8);   /* last menu/dialogue text with details */
 
+/* Opens a runtime library shipped next to the executable (Prism, Steam Audio);
+ * SDL_LoadObject handle or NULL (pc_access_speech.c). */
+void* pca_load_library(const char* file);
+
 /* ------------------------------------------------------------------------- */
 /* Logging (access_log.txt when enabled with --access-log or access_log=1)   */
 /* ------------------------------------------------------------------------- */

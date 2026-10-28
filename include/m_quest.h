@@ -46,8 +46,16 @@ enum {
     mQst_QUEST_TYPE_NUM = mQst_QUEST_TYPE_NONE
 };
 
+/* PC: Linux uses the Windows (Microsoft) bit-field layout here, time_limit at
+ * 0x04, which is what pc_save_bswap.c converts saves for. */
+#if defined(TARGET_PC) && !defined(_WIN32)
+#define mQst_BASE_LAYOUT __attribute__((ms_struct))
+#else
+#define mQst_BASE_LAYOUT
+#endif
+
 /* sizeof(mQst_base_c) == 0xC */
-typedef struct quest_base_s {
+typedef struct mQst_BASE_LAYOUT quest_base_s {
     /* 0x00 */ u32 quest_type : 2;         /* type, 0 = delivery, 1 = errand, 2 = contest, 3 = none */
     /* 0x00 */ u32 quest_kind : 6;         /* kind, differs by type */
     /* 0x01 */ u32 time_limit_enabled : 1; /* when set, the time limit will be utilized */

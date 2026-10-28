@@ -1,28 +1,36 @@
 /* pc_access_speech.c - Screen reader / TTS output through Prism.
  *
  * Prism (https://github.com/ethindp/prism, MPL-2.0) is loaded at runtime from
- * prism.dll next to the executable so the game still runs without it. Prism
- * picks the best available backend (NVDA, JAWS, ... falling back to SAPI or
- * OneCore voices). All calls happen on the game thread.
+ * prism.dll (Linux: libprism.so) next to the executable so the game still runs
+ * without it. Prism picks the best available backend (Windows: NVDA, JAWS, ...
+ * falling back to SAPI or OneCore voices; Linux: Speech Dispatcher).
+ * All calls happen on the game thread.
  */
-#include "pc_access.h"
+#include "pc_access_internal.h"
 #include "pc_platform.h"
 
+#ifdef _WIN32
+#define PRISM_LIB_NAME "prism.dll"
+#define PRISM_CALL __cdecl
+#else
+#define PRISM_LIB_NAME "libprism.so"
+#define PRISM_CALL
+#endif
 
 typedef struct PrismContext PrismContext;
 typedef struct PrismBackend PrismBackend;
 
-typedef PrismContext* (__cdecl* PFN_prism_init)(void* cfg);
-typedef void (__cdecl* PFN_prism_shutdown)(PrismContext* ctx);
-typedef PrismBackend* (__cdecl* PFN_prism_registry_acquire_best)(PrismContext* ctx);
-typedef const char* (__cdecl* PFN_prism_backend_name)(PrismBackend* backend);
-typedef int (__cdecl* PFN_prism_backend_output)(PrismBackend* backend, const char* text, bool interrupt);
-typedef int (__cdecl* PFN_prism_backend_speak)(PrismBackend* backend, const char* text, bool interrupt);
-typedef int (__cdecl* PFN_prism_backend_stop)(PrismBackend* backend);
-typedef void (__cdecl* PFN_prism_backend_free)(PrismBackend* backend);
+typedef PrismContext* (PRISM_CALL* PFN_prism_init)(void* cfg);
+typedef void (PRISM_CALL* PFN_prism_shutdown)(PrismContext* ctx);
+typedef PrismBackend* (PRISM_CALL* PFN_prism_registry_acquire_best)(PrismContext* ctx);
+typedef const char* (PRISM_CALL* PFN_prism_backend_name)(PrismBackend* backend);
+typedef int (PRISM_CALL* PFN_prism_backend_output)(PrismBackend* backend, const char* text, bool interrupt);
+typedef int (PRISM_CALL* PFN_prism_backend_speak)(PrismBackend* backend, const char* text, bool interrupt);
+typedef int (PRISM_CALL* PFN_prism_backend_stop)(PrismBackend* backend);
+typedef void (PRISM_CALL* PFN_prism_backend_free)(PrismBackend* backend);
 
 static struct {
-    HMODULE dll;
+    void* lib;
     PFN_prism_init init;
     PFN_prism_shutdown shutdown;
     PFN_prism_registry_acquire_best acquire_best;
@@ -42,8 +50,39 @@ static int s_hist_head = 0;
 static int s_hist_len = 0;
 static int s_hist_cursor = 0;
 
+/* Windows: LoadLibrary's own search, which starts in the exe folder. dlopen
+ * does not look there, so other platforms try the full path first. */
+void* pca_load_library(const char* file) {
+    void* lib = NULL;
+#ifndef _WIN32
+    char first_error[512] = "";
+    char* base = SDL_GetBasePath();
+    if (base) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s%s", base, file);
+        SDL_free(base);
+        lib = SDL_LoadObject(path);
+        if (!lib) {
+            snprintf(first_error, sizeof(first_error), "%s", SDL_GetError());
+            printf("[access] %s\n", first_error);
+        }
+    }
+#endif
+    if (!lib) {
+        lib = SDL_LoadObject(file);
+#ifndef _WIN32
+        /* the copy next to the game says why it was rejected (wrong ELF
+         * class, missing dependency); the bare name only "cannot open" */
+        if (!lib && first_error[0]) {
+            SDL_SetError("%s", first_error);
+        }
+#endif
+    }
+    return lib;
+}
+
 static void* load_sym(const char* name) {
-    return (void*)GetProcAddress(s_prism.dll, name);
+    return SDL_LoadFunction(s_prism.lib, name);
 }
 
 static int acquire_backend(void) {
@@ -64,10 +103,15 @@ static int acquire_backend(void) {
 }
 
 void pc_access_speech_init(void) {
+#ifndef _WIN32
+    if (s_prism.ctx) {
+        return; /* already started before the window (pc_main.c) */
+    }
+#endif
     memset(&s_prism, 0, sizeof(s_prism));
-    s_prism.dll = LoadLibraryA("prism.dll");
-    if (!s_prism.dll) {
-        printf("[access] prism.dll not found; speech disabled\n");
+    s_prism.lib = pca_load_library(PRISM_LIB_NAME);
+    if (!s_prism.lib) {
+        printf("[access] " PRISM_LIB_NAME " not found (%s); speech disabled\n", SDL_GetError());
         return;
     }
     s_prism.init = (PFN_prism_init)load_sym("prism_init");
@@ -80,9 +124,9 @@ void pc_access_speech_init(void) {
     s_prism.backend_free = (PFN_prism_backend_free)load_sym("prism_backend_free");
     if (!s_prism.init || !s_prism.shutdown || !s_prism.acquire_best || !s_prism.backend_name ||
         !s_prism.output || !s_prism.speak || !s_prism.stop || !s_prism.backend_free) {
-        printf("[access] prism.dll is missing exports; speech disabled\n");
-        FreeLibrary(s_prism.dll);
-        s_prism.dll = NULL;
+        printf("[access] " PRISM_LIB_NAME " is missing exports; speech disabled\n");
+        SDL_UnloadObject(s_prism.lib);
+        s_prism.lib = NULL;
         return;
     }
     /* NULL config: default registry, no background availability thread. */
@@ -103,7 +147,7 @@ void pc_access_speech_shutdown(void) {
         s_prism.shutdown(s_prism.ctx);
         s_prism.ctx = NULL;
     }
-    /* prism.dll is left loaded: its worker threads may still be unwinding. */
+    /* Prism is left loaded: its worker threads may still be unwinding. */
 }
 
 void pc_access_speech_redetect(void) {

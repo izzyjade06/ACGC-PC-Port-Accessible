@@ -1,6 +1,7 @@
 /* pc_settings.c - runtime settings loaded from settings.ini */
 #include "pc_settings.h"
 #include "pc_platform.h"
+#include "pc_hrtf.h"
 #include "m_player_lib.h"
 #include "ac_birth_control.h"
 
@@ -63,7 +64,7 @@ static const char* SETTINGS_FILE = "settings.ini";
     "access_log = 0\n" \
     "\n" \
     "[HRTF]\n" \
-    "# 3D headphone audio for the whole game (Steam Audio, needs phonon.dll): 0 = off, 1 = on\n" \
+    "# 3D headphone audio for the whole game (Steam Audio, needs " PC_HRTF_LIB_NAME "): 0 = off, 1 = on\n" \
     "hrtf = 0\n" \
     "# With HRTF on, play music and menu sounds through virtual front speakers: 0 = off, 1 = on\n" \
     "hrtf_virtual_speakers = 1\n" \
@@ -314,7 +315,7 @@ void pc_settings_save(void) {
     fprintf(f, "access_log = %d\n", g_pc_settings.access_log);
     fprintf(f, "\n");
     fprintf(f, "[HRTF]\n");
-    fprintf(f, "# 3D headphone audio for the whole game (Steam Audio, needs phonon.dll): 0 = off, 1 = on\n");
+    fprintf(f, "# 3D headphone audio for the whole game (Steam Audio, needs " PC_HRTF_LIB_NAME "): 0 = off, 1 = on\n");
     fprintf(f, "hrtf = %d\n", g_pc_settings.hrtf);
     fprintf(f, "# With HRTF on, play music and menu sounds through virtual front speakers: 0 = off, 1 = on\n");
     fprintf(f, "hrtf_virtual_speakers = %d\n", g_pc_settings.hrtf_virtual_speakers);

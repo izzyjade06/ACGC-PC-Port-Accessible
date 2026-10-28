@@ -2,17 +2,20 @@
 
 This port includes a built-in accessibility layer so blind and low-vision players can play Animal Crossing
 from the first boot to every daily activity. It speaks through your screen reader (NVDA, JAWS and others) or
-the Windows voices, and adds sound cues for navigation, fishing, bugs and more. It is inspired by
-[Stardew Access](https://github.com/khanshoaib3/stardew-access).
+the Windows voices (on Linux, Speech Dispatcher), and adds sound cues for navigation, fishing, bugs and more.
+It is inspired by [Stardew Access](https://github.com/khanshoaib3/stardew-access).
 
 Speech works out of the box. It is on by default and uses
 [Prism](https://github.com/ethindp/prism), which picks the best available output automatically:
-NVDA, JAWS, other screen readers, then the Windows OneCore or SAPI voices.
+NVDA, JAWS, other screen readers, then the Windows OneCore or SAPI voices. On Linux, see [Linux](#linux).
 
 ## Setup
 
-1. Put your Animal Crossing (USA) disc image in the `rom` folder next to `AnimalCrossing.exe`.
-2. Start `AnimalCrossing.exe`. You'll hear "Animal Crossing accessibility loaded. Press F1 for keys."
+1. Start `AnimalCrossing.exe`. You'll hear "Animal Crossing accessibility loaded. Press F1 for keys."
+2. The first time, the game says it needs your own Animal Crossing (USA) disc image and opens a standard file
+   window: choose the `.iso`, `.gcm` or `.ciso` file (or type its full path and press Enter). The game checks
+   it, says what is wrong if it is another game or version, and copies it into the `rom` folder. You can also
+   put the file in the `rom` folder yourself before starting.
 3. Optional, for 3D headphone audio: run `pc/tools/fetch_steamaudio.ps1` (or copy `phonon.dll` from the
    Steam Audio 4.8.1 SDK, `lib/windows-x86`) next to the game and press **F8**.
 
@@ -23,6 +26,26 @@ NVDA, JAWS, other screen readers, then the Windows OneCore or SAPI voices.
 - Left Shift is the game's B button. If pressing it silences NVDA, that's NVDA's normal behaviour;
   the game's own speech is not lost — press **R** to hear the last line again.
 - Sleep mode (NVDA+Shift+S) is not needed; the game speaks for itself.
+
+## Linux
+
+The Linux version (see [Building on Linux](README.md#building-on-linux)) has the same speech, keys, sounds and
+settings. Start `AnimalCrossing` instead of `AnimalCrossing.exe`.
+
+- Speech goes through Speech Dispatcher, so the `speech-dispatcher` package must be installed (most desktops
+  include it; the game starts it if it isn't running). The 32-bit client library comes with the game. If the
+  game is silent, check that `spd-say hello` speaks.
+- The game uses Speech Dispatcher's default voice, rate and pitch: change them with `spd-conf` or in
+  `~/.config/speech-dispatcher/speechd.conf`.
+- Orca is not needed. It can keep running: the game speaks over its own Speech Dispatcher connection.
+- **F9** reconnects speech, for example after Speech Dispatcher was restarted.
+- If the 32-bit sound or OpenGL library the game needs is missing, it says so ("could not start: no sound
+  device" or "could not start the graphics") before it closes. The packages to install are listed under
+  [Running](README.md#running).
+- 3D audio works the same way and is also off by default: run `pc/tools/fetch_steamaudio.sh` before building
+  (it builds `libphonon.so` from the Steam Audio 4.8.1 source, so it runs on any 64-bit x86 PC), then press **F8**.
+  Do not use `lib/linux-x86/libphonon.so` from Valve's SDK instead: it needs a processor with AVX-512, and on
+  others the game says "3D audio unavailable" and keeps normal stereo.
 
 ## Game controls (keyboard defaults)
 
@@ -124,7 +147,7 @@ and right. With 3D audio on, they come from their real direction.
 3D audio is **off by default**. When you turn it on (F8 or the Access tab in Settings), the whole game is
 rendered for headphones with Valve's Steam Audio: villagers, footsteps, bugs, the river and the sea come from
 their actual direction, including in front and behind, and music and menu sounds play from virtual speakers in
-front of you. If `phonon.dll` is missing, the game says so and keeps normal stereo.
+front of you. If `phonon.dll` (Linux: `libphonon.so`) is missing, the game says so and keeps normal stereo.
 
 ## Settings
 
@@ -154,4 +177,6 @@ The layer lives in `pc/src/pc_access_*.c` with the contract in `pc/include/pc_ac
 Run `AnimalCrossing.exe --access-script test.txt --access-mute` to play scripted input and record everything
 spoken to `access_log.txt` (see the command list at the top of `pc/src/pc_access_script.c`).
 `prism.dll` is a 32-bit build of Prism (MPL-2.0) made with `pc/tools/build_prism_x86.ps1`; Steam Audio
-(Apache-2.0) is fetched with `pc/tools/fetch_steamaudio.ps1`.
+(Apache-2.0) is fetched with `pc/tools/fetch_steamaudio.ps1`. On Linux, `libprism.so` and the Speech
+Dispatcher client bundled with it come from `pc/tools/build_prism_linux_x86.sh`, `libphonon.so` from
+`pc/tools/fetch_steamaudio.sh`, and `pc/tools/linux/docker_run.sh` boots the game headless in Docker for tests.

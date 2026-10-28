@@ -26,4 +26,16 @@ u8* pc_disc_extract_rel(void); /* handles Yaz0 decompression */
 /* Close disc image and free resources. */
 void pc_disc_shutdown(void);
 
+/* Check that path (UTF-8) is a disc image of Animal Crossing (USA), revision 0, the only
+ * version this port runs. Returns 1 if so; otherwise 0 with a reason that completes the
+ * sentence "That file ..." in why (e.g. "is the European version of Animal Crossing"). */
+int pc_disc_check_image(const char* path, char* why, int why_size);
+
+/* Why pc_disc_init skipped a disc image it found, as "<file> <reason>"; "" if none. */
+const char* pc_disc_rejected(void);
+
+/* Check path and copy it into rom/ as "Animal Crossing (USA).<ext>", calling progress
+ * (may be NULL) between chunks. Returns 1 on success; otherwise 0 with the reason in why. */
+int pc_disc_import(const char* path, void (*progress)(void), char* why, int why_size);
+
 #endif /* PC_DISC_H */

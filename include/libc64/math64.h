@@ -25,6 +25,9 @@ f32 fsqrt(f32);
 f32 facos(f32);
 #else
 /* PC stubs - these will be implemented in pc_mtx.c */
+#ifndef _WIN32
+#define fsqrt ac_fsqrt /* glibc <math.h> has its own fsqrt (float from double) */
+#endif
 s16 sins(u16);
 s16 coss(u16);
 f32 fatan2(f32, f32);

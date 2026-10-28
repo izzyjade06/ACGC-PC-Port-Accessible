@@ -148,7 +148,7 @@ static PCSettings s_live_seen;
 
 /* The 3D audio row edits the real HRTF state, not the saved preference:
  * g_pc_settings.hrtf stays 1 when Steam Audio failed to load at startup
- * (so a missing phonon.dll doesn't rewrite settings.ini), and the row then
+ * (so a missing library doesn't rewrite settings.ini), and the row then
  * reads Unavailable instead of On. */
 enum { HRTF_ROW_OFF = 0, HRTF_ROW_ON = 1, HRTF_ROW_UNAVAILABLE = 2 };
 static int s_hrtf_row = HRTF_ROW_OFF;      /* pending row value */
@@ -814,7 +814,7 @@ static void apply_pending(void) {
         s_res_old_h = g_pc_settings.window_height;
     }
 
-    /* Optional HRTF: phonon.dll loads only when enabled; keep stereo if it
+    /* Optional HRTF: Steam Audio loads only when enabled; keep stereo if it
      * fails. On also retries after a failed load at startup. */
     if (hrtf_row_changed()) {
         if (s_hrtf_row == HRTF_ROW_ON) {

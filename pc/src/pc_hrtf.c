@@ -1,9 +1,10 @@
 /* pc_hrtf.c - Optional Steam Audio HRTF for game audio and accessibility cues.
  *
- * phonon.dll (32-bit Steam Audio 4.8.1) is loaded with LoadLibrary only when
- * the option is enabled. Its x86 exports are __stdcall and decorated
- * ("_iplContextCreate@8"), so every function pointer is IPLCALL and looked up
- * by its decorated name. The built-in HRTF only supports 24/44.1/48 kHz
+ * phonon.dll / libphonon.so (32-bit Steam Audio 4.8.1) is loaded with
+ * SDL_LoadObject only when the option is enabled. The Windows x86 exports are
+ * __stdcall and decorated ("_iplContextCreate@8"), so every function pointer
+ * is IPLCALL and looked up by its decorated name first (Linux exports plain
+ * cdecl names). The built-in HRTF only supports 24/44.1/48 kHz
  * (verified: 32 kHz fails with IPL_STATUS_INITIALIZATION).
  *
  * Game path: the jaudio_NES mixer runs 4 updates of 200 samples per audio
@@ -23,9 +24,9 @@
  * Cue path: pc_access_audio.c renders its voices in 256-sample blocks at
  * 44.1 kHz through a separate IPLHRTF and one effect per cue voice.
  *
- * With hrtf=0 nothing here runs: no DLL, no extra Acmds, no port commands.
- * Builds without phonon.h (or off Windows) compile a stub that always
- * reports 3D audio as unavailable.
+ * With hrtf=0 nothing here runs: no library load, no extra Acmds, no port
+ * commands. Builds without phonon.h compile a stub that always reports 3D
+ * audio as unavailable.
  */
 #include "pc_platform.h"
 #include "pc_settings.h"
@@ -34,7 +35,7 @@
 
 #include <stdarg.h>
 
-#if defined(_WIN32) && defined(__has_include)
+#if defined(__has_include)
 #if __has_include("phonon.h")
 #include "phonon.h"
 #define PC_HRTF_PHONON 1
@@ -115,8 +116,14 @@ static void mxcsr_leave(unsigned int old) {
 }
 
 #if PC_HRTF_PHONON
+#ifndef _WIN32
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/stat.h>
+#endif
+
 /* ------------------------------------------------------------------------- */
-/* phonon.dll                                                                */
+/* Steam Audio runtime (phonon.dll / libphonon.so)                           */
 /* ------------------------------------------------------------------------- */
 
 typedef IPLerror (IPLCALL* PFN_iplContextCreate)(IPLContextSettings*, IPLContext*);
@@ -141,8 +148,9 @@ typedef IPLAudioEffectState (IPLCALL* PFN_iplBinauralEffectApply)(IPLBinauralEff
 PHONON_FUNCS(X_DECL)
 #undef X_DECL
 
-static HMODULE s_dll = NULL;
+static void* s_lib = NULL;
 static int s_syms_ok = 0;
+static int s_broken = 0;                    /* Steam Audio crashed once: never call it again */
 static IPLContext s_ctx = NULL;
 static IPLHRTF s_hrtf_game = NULL;          /* 48000 Hz / 200 */
 static IPLHRTF s_hrtf_cue = NULL;           /* 44100 Hz / 256 */
@@ -152,15 +160,16 @@ static IPLBinauralEffect s_fx_cue[PC_HRTF_CUE_VOICES];
 
 typedef void (*GenericFn)(void);
 
-/* x86 exports are "_name@N"; fall back to the plain name for a .def build. */
+/* Windows x86 exports are "_name@N"; fall back to the plain name (Linux, or a
+ * .def build). */
 static GenericFn phonon_sym(const char* name, int arg_bytes) {
     char dec[96];
     GenericFn p;
 
     snprintf(dec, sizeof(dec), "_%s@%d", name, arg_bytes);
-    p = (GenericFn)GetProcAddress(s_dll, dec);
+    p = (GenericFn)SDL_LoadFunction(s_lib, dec);
     if (!p) {
-        p = (GenericFn)GetProcAddress(s_dll, name);
+        p = (GenericFn)SDL_LoadFunction(s_lib, name);
     }
     return p;
 }
@@ -217,7 +226,7 @@ static int create_effects(int rate, int frame, IPLHRTF hrtf, IPLBinauralEffect* 
     as.frameSize = frame;
     for (i = 0; i < count; i++) {
         memset(&bs, 0, sizeof(bs));
-        bs.hrtf = hrtf; /* must be non-NULL: the DLL dereferences it */
+        bs.hrtf = hrtf; /* must be non-NULL: Steam Audio dereferences it */
         e = p_iplBinauralEffectCreate(s_ctx, &as, &bs, &fx[i]);
         if (e != IPL_STATUS_SUCCESS || !fx[i]) {
             fx[i] = NULL;
@@ -228,37 +237,11 @@ static int create_effects(int rate, int frame, IPLHRTF hrtf, IPLBinauralEffect* 
     return 1;
 }
 
-/* Loads phonon.dll and creates every object, once. Calling thread only. */
-static int create_resources(void) {
+/* Context, HRTFs and effects; releases what it made on failure. */
+static int create_objects(void) {
     IPLContextSettings cs;
     IPLerror e;
-    Uint32 t0;
 
-    if (s_ready) {
-        return 1;
-    }
-    t0 = SDL_GetTicks();
-    if (!s_dll) {
-        s_dll = LoadLibraryA("phonon.dll");
-        if (!s_dll) {
-            set_status("phonon.dll was not found next to the game");
-            return 0;
-        }
-    }
-    if (!s_syms_ok) {
-        const char* missing = NULL;
-#define X_LOAD(n, b)                                    \
-        if (!(p_##n = (PFN_##n)phonon_sym(#n, b))) {    \
-            if (!missing) missing = #n;                 \
-        }
-        PHONON_FUNCS(X_LOAD)
-#undef X_LOAD
-        if (missing) {
-            set_status("phonon.dll does not export %s", missing);
-            return 0;
-        }
-        s_syms_ok = 1;
-    }
     if (!s_ctx) {
         memset(&cs, 0, sizeof(cs));
         cs.version = STEAMAUDIO_VERSION;
@@ -279,6 +262,117 @@ static int create_resources(void) {
         release_objects();
         return 0;
     }
+    return 1;
+}
+
+#ifndef _WIN32
+/* Valve's prebuilt 32-bit Linux Steam Audio (4.6.1 to 4.8.1 checked) runs
+ * AVX-512 code while creating the HRTF even on processors without AVX-512,
+ * and the game would die with SIGILL (pc/tools/fetch_steamaudio.sh builds one
+ * for any SSE2 processor instead). Creation and one silent render per effect bank
+ * run under a SIGILL guard on this thread; once it fires, Steam Audio is
+ * never called again (its half-built objects are leaked). */
+static sigjmp_buf s_ill_jmp;
+static SDL_threadID s_ill_thread;
+
+static void warm_up(void);
+
+static void on_sigill(int sig) {
+    if (SDL_ThreadID() == s_ill_thread) {
+        siglongjmp(s_ill_jmp, 1);
+    }
+    signal(sig, SIG_DFL); /* another thread: crash as before */
+}
+
+static int create_objects_guarded(void) {
+    struct sigaction sa, old_sa;
+    int ok;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigill;
+    sigemptyset(&sa.sa_mask);
+    s_ill_thread = SDL_ThreadID();
+    sigaction(SIGILL, &sa, &old_sa);
+    if (sigsetjmp(s_ill_jmp, 1) == 0) {
+        ok = create_objects();
+        if (ok) {
+            warm_up();
+        }
+    } else {
+        ok = 0;
+        s_broken = 1;
+        set_status("Steam Audio's Linux library does not run on this processor");
+    }
+    sigaction(SIGILL, &old_sa, NULL);
+    return ok;
+}
+
+/* 1 when the file is in the executable's folder (pca_load_library tries it
+ * there first). */
+static int lib_next_to_game(const char* file) {
+    char path[1024];
+    struct stat st;
+    char* base = SDL_GetBasePath();
+
+    if (!base) {
+        return 0;
+    }
+    snprintf(path, sizeof(path), "%s%s", base, file);
+    SDL_free(base);
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+#endif
+
+/* Loads Steam Audio and creates every object, once. Calling thread only. */
+static int create_resources(void) {
+    Uint32 t0;
+
+    if (s_ready) {
+        return 1;
+    }
+    if (s_broken) {
+        return 0; /* s_status still says why */
+    }
+    t0 = SDL_GetTicks();
+    if (!s_lib) {
+        s_lib = pca_load_library(PC_HRTF_LIB_NAME);
+        if (!s_lib) {
+            printf("[HRTF] %s\n", SDL_GetError());
+#ifndef _WIN32
+            if (lib_next_to_game(PC_HRTF_LIB_NAME)) {
+                /* the dynamic loader rejected it: say so, not "not found" */
+                set_status(PC_HRTF_LIB_NAME " is next to the game but could not be loaded%s",
+                           strstr(SDL_GetError(), "ELFCLASS64")
+                               ? ": it is the 64-bit version, the game needs the 32-bit one"
+                               : "");
+                return 0;
+            }
+#endif
+            set_status(PC_HRTF_LIB_NAME " was not found next to the game");
+            return 0;
+        }
+    }
+    if (!s_syms_ok) {
+        const char* missing = NULL;
+#define X_LOAD(n, b)                                    \
+        if (!(p_##n = (PFN_##n)phonon_sym(#n, b))) {    \
+            if (!missing) missing = #n;                 \
+        }
+        PHONON_FUNCS(X_LOAD)
+#undef X_LOAD
+        if (missing) {
+            set_status(PC_HRTF_LIB_NAME " does not export %s", missing);
+            return 0;
+        }
+        s_syms_ok = 1;
+    }
+#ifdef _WIN32
+    if (!create_objects()) {
+#else
+    if (!create_objects_guarded()) {
+#endif
+        return 0;
+    }
     s_ready = 1;
     s_status[0] = '\0';
     printf("[HRTF] Steam Audio ready (%u ms)\n", (unsigned)(SDL_GetTicks() - t0));
@@ -286,11 +380,14 @@ static int create_resources(void) {
 }
 
 static void destroy_resources(void) {
+    if (s_broken) {
+        return; /* never call into Steam Audio again */
+    }
     release_objects();
     if (s_syms_ok && s_ctx) {
         p_iplContextRelease(&s_ctx);
     }
-    /* phonon.dll stays mapped until exit (static CRT / IPP dispatch state). */
+    /* Steam Audio stays mapped until exit (static CRT / IPP dispatch state). */
 }
 
 static IPLBinauralEffect fx_get(int bank, int index) {
@@ -351,6 +448,24 @@ static void fx_apply(int bank, int index, float* in, float* out_l, float* out_r,
     p_iplBinauralEffectApply(fx, &bp, &ib, &ob);
 }
 
+#ifndef _WIN32
+/* One silent block through each effect bank, so a processor problem in the
+ * render kernels shows up under the guard instead of on an audio thread. */
+static void warm_up(void) {
+    static const float ahead[3] = { 0.0f, 0.0f, -1.0f };
+    float in[PC_HRTF_CUE_FRAME], out_l[PC_HRTF_CUE_FRAME], out_r[PC_HRTF_CUE_FRAME];
+
+    memset(in, 0, sizeof(in));
+    fx_apply(FX_GAME, 0, in, out_l, out_r, HRTF_GAME_FRAME, ahead, 1.0f, 1);
+    fx_apply(FX_GAME, 0, in, out_l, out_r, HRTF_GAME_FRAME, ahead, 1.0f, 0);
+    fx_apply(FX_VSPK, 0, in, out_l, out_r, HRTF_GAME_FRAME, ahead, 1.0f, 1);
+    fx_apply(FX_CUE, 0, in, out_l, out_r, PC_HRTF_CUE_FRAME, ahead, 1.0f, 1);
+    fx_reset(FX_GAME, 0);
+    fx_reset(FX_VSPK, 0);
+    fx_reset(FX_CUE, 0);
+}
+#endif
+
 #else /* !PC_HRTF_PHONON */
 
 static int create_resources(void) {
@@ -397,7 +512,7 @@ void pc_hrtf_init(void) {
         printf("[HRTF] unavailable: %s\n", s_status);
         pc_access_speakf(0, "3D audio unavailable: %s", s_status);
         /* stay in stereo but keep the saved preference (hrtf=1), so a
-         * temporarily missing phonon.dll doesn't overwrite settings.ini; F8 or
+         * temporarily missing Steam Audio doesn't overwrite settings.ini; F8 or
          * the settings menu retry and report the reason */
     }
 }

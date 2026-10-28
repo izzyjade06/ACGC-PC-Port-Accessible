@@ -14,7 +14,7 @@
 
 /* --- XXHash64 (seed=0, matches Dolphin's GetHash64) --- */
 
-typedef unsigned long long xxh_u64;
+typedef unsigned long long xxh_u64 PC_ALIGN64; /* texture_cache.bin entries as on Windows */
 typedef unsigned int xxh_u32;
 
 #define XXH_PRIME64_1 0x9E3779B185EBCA87ULL

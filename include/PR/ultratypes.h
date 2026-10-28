@@ -34,28 +34,37 @@
  */
 #if defined(_LANGUAGE_C) || defined(_LANGUAGE_C_PLUS_PLUS) || defined(TARGET_PC)
 
+/* 8-byte alignment of 64-bit struct members on 32-bit Linux (see dolphin/types.h) */
+#ifndef PC_ALIGN64
+#if defined(TARGET_PC) && defined(__i386__) && !defined(_WIN32)
+#define PC_ALIGN64 __attribute__((aligned(8)))
+#else
+#define PC_ALIGN64
+#endif
+#endif
+
 typedef unsigned char       u8;     /* unsigned  8-bit */
 typedef unsigned short      u16;    /* unsigned 16-bit */
 typedef unsigned long       u32;    /* unsigned 32-bit */
-typedef unsigned long long  u64;    /* unsigned 64-bit */
+typedef unsigned long long  u64 PC_ALIGN64;    /* unsigned 64-bit */
 
 typedef signed char         s8;     /* signed  8-bit */
 typedef short               s16;    /* signed 16-bit */
 typedef long                s32;    /* signed 32-bit */
-typedef long long           s64;    /* signed 64-bit */
+typedef long long           s64 PC_ALIGN64;    /* signed 64-bit */
 
 typedef volatile unsigned char      vu8;    /* unsigned  8-bit */
 typedef volatile unsigned short     vu16;   /* unsigned 16-bit */
 typedef volatile unsigned long      vu32;   /* unsigned 32-bit */
-typedef volatile unsigned long long vu64;   /* unsigned 64-bit */
+typedef volatile unsigned long long vu64 PC_ALIGN64;   /* unsigned 64-bit */
 
 typedef volatile signed char        vs8;    /* signed  8-bit */
 typedef volatile short              vs16;   /* signed 16-bit */
 typedef volatile long               vs32;   /* signed 32-bit */
-typedef volatile long long          vs64;   /* signed 64-bit */
+typedef volatile long long          vs64 PC_ALIGN64;   /* signed 64-bit */
 
 typedef float   f32;    /* single prec floating point */
-typedef double  f64;    /* double prec floating point */
+typedef double  f64 PC_ALIGN64;    /* double prec floating point */
 
 #ifdef TARGET_PC
 #include <stddef.h>

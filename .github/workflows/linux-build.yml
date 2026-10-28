@@ -1,0 +1,49 @@
+# Builds the 32-bit Linux version in the same Docker image as
+# pc/tools/linux/docker_build.sh and uploads pc/build-linux32/bin.
+# No disc image is available here, so the game is built but not run.
+name: Linux build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# The job only reads the repository; the build scripts get no write token.
+permissions:
+  contents: read
+
+jobs:
+  linux-i686:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Optional 3D audio: libphonon.so built from the Steam Audio source for any
+      # SSE2 processor (Valve's prebuilt one needs AVX-512). HRTF stays off by
+      # default in settings.ini.
+      - name: Steam Audio (libphonon.so from source, Docker)
+        run: bash pc/tools/fetch_steamaudio.sh
+
+      - name: Build (Docker, i686)
+        run: bash pc/tools/linux/docker_build.sh
+
+      - name: Check the binary
+        run: |
+          file pc/build-linux32/bin/AnimalCrossing
+          readelf -d pc/build-linux32/bin/AnimalCrossing | grep -E 'NEEDED|RUNPATH'
+          test -f pc/build-linux32/bin/libprism.so
+          test -f pc/build-linux32/bin/libphonon.so
+          ls -l pc/build-linux32/bin
+
+      # upload-artifact zips without file modes; the tarball keeps
+      # AnimalCrossing executable.
+      - name: Package
+        run: tar -C pc/build-linux32 --transform 's,^bin,AnimalCrossing-linux-i686,' -czf AnimalCrossing-linux-i686.tar.gz bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AnimalCrossing-linux-i686
+          path: AnimalCrossing-linux-i686.tar.gz
+          if-no-files-found: error

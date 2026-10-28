@@ -34,7 +34,7 @@ typedef struct {
     int access_spoilers;        /* 1=reveal hidden info (buried item types, tree contents) */
     int access_log;             /* 1=write access_log.txt with everything spoken */
 
-    /* Optional HRTF spatial audio for the whole game (Steam Audio, phonon.dll) */
+    /* Optional HRTF spatial audio for the whole game (Steam Audio) */
     int hrtf;                   /* 0=normal stereo (default), 1=HRTF binaural */
     int hrtf_virtual_speakers;  /* 1=music/UI through virtual front speakers when hrtf=1 */
     int hrtf_volume;            /* HRTF source gain percent 0-200 (default 100) */

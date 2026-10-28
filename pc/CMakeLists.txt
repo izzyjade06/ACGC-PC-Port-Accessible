@@ -51,6 +51,19 @@ add_compile_options(
     -fwrapv
 )
 
+# Linux: build a PIE so the executable and its brk heap load far above the N64
+# segment addresses (0x03000000-0x0FFFFFFF) that emu64::seg2k0 reinterprets;
+# a non-PIE i386 executable loads at 0x08048000 with its heap right after it.
+# mmap'd memory (arena, thread stacks, libraries) is kept out of that window by
+# pc_reserve_low_memory() in pc_main.c, which matters when the kernel uses the
+# bottom-up layout (ulimit -s unlimited, vm.legacy_va_layout).
+# The 64-bit file API is needed because the 32-bit readdir()/stat() fail with
+# EOVERFLOW on file systems with 64-bit inode numbers (XFS, btrfs, Docker mounts).
+if(UNIX AND NOT APPLE)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    add_compile_definitions(_FILE_OFFSET_BITS=64)
+endif()
+
 # =============================================================================
 # Include paths
 # =============================================================================
@@ -380,8 +393,8 @@ add_compile_options($<$<COMPILE_LANGUAGE:C>:-Dnullptr=NULL>)
 # Accessibility layer (screen reader speech, audio cues, navigation helpers)
 file(GLOB PC_ACCESS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/pc_access*.c")
 list(APPEND PC_SOURCES ${PC_ACCESS_SOURCES})
-# Optional Steam Audio HRTF: phonon.dll is loaded at runtime, only phonon.h is
-# needed to build (pc_hrtf.c compiles a stub when it is missing).
+# Optional Steam Audio HRTF: phonon.dll / libphonon.so is loaded at runtime,
+# only phonon.h is needed to build (pc_hrtf.c compiles a stub when it is missing).
 list(APPEND PC_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/pc_hrtf.c)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/pc_hrtf.c
     PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/lib/steamaudio"
@@ -435,7 +448,7 @@ else()
 endif()
 
 if(WIN32)
-    target_link_libraries(ac_pc opengl32 winmm imm32 version setupapi)
+    target_link_libraries(ac_pc opengl32 winmm imm32 version setupapi comdlg32)
 else()
     find_package(OpenGL REQUIRED)
     target_link_libraries(ac_pc OpenGL::GL dl pthread m)
@@ -481,6 +494,7 @@ if(WIN32)
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/prism/prism.dll"
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/prism/LICENSE-PRISM.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/prism/NOTICE-PRISM.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/prism/LICENSE-PRISM-THIRDPARTY.txt"
     )
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/lib/steamaudio/phonon.dll")
         list(APPEND PC_ACCESS_RUNTIME_FILES
@@ -496,6 +510,75 @@ if(WIN32)
         COMMENT "Copying accessibility runtime DLLs to bin/"
     )
     install(FILES ${PC_ACCESS_RUNTIME_FILES} DESTINATION bin)
+endif()
+
+# Linux runtime next to the executable, found through RUNPATH $ORIGIN so the
+# bin/ folder runs anywhere without 32-bit SDL2 installed:
+#   libSDL2-2.0.so.0  - the 32-bit SDL2 the game was linked against
+#   lib/prism/linux-x86/* - libprism.so (Speech Dispatcher backend) plus the
+#                       speech client libraries and licenses bundled with it
+#   libphonon.so      - Steam Audio for the optional HRTF mode (fetch_steamaudio.sh)
+# Copied on every build (cheap), so libraries added later are picked up.
+if(UNIX AND NOT APPLE)
+    option(PC_BUNDLE_SDL2 "Linux: copy libSDL2-2.0.so.0 next to the executable" ON)
+
+    set_target_properties(ac_pc PROPERTIES
+        BUILD_WITH_INSTALL_RPATH ON
+        INSTALL_RPATH "$ORIGIN"
+    )
+    # The C++ runtime is linked statically: no libstdc++ version requirements.
+    target_link_options(ac_pc PRIVATE -pie -Wl,--enable-new-dtags -static-libgcc -static-libstdc++)
+
+    set(PC_LINUX_RUNTIME_FILES "")
+    if(PC_BUNDLE_SDL2)
+        find_library(PC_SDL2_RUNTIME NAMES libSDL2-2.0.so.0
+            HINTS ${SDL2_LIBDIR} ${SDL2_LIBRARY_DIRS} "${SDL2_DIR}/../..")
+        if(PC_SDL2_RUNTIME)
+            message(STATUS "Bundling SDL2 runtime: ${PC_SDL2_RUNTIME}")
+        else()
+            message(WARNING "libSDL2-2.0.so.0 not found; players will need 32-bit SDL2 installed")
+        endif()
+    endif()
+    file(GLOB PC_PRISM_LINUX_FILES CONFIGURE_DEPENDS LIST_DIRECTORIES false
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/prism/linux-x86/*")
+    if(PC_PRISM_LINUX_FILES)
+        list(APPEND PC_LINUX_RUNTIME_FILES ${PC_PRISM_LINUX_FILES}
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/prism/LICENSE-PRISM.txt"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/prism/NOTICE-PRISM.txt"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/prism/LICENSE-PRISM-THIRDPARTY.txt"
+        )
+    else()
+        message(STATUS "Prism for Linux not found (pc/lib/prism/linux-x86); the game will run without speech")
+    endif()
+    file(GLOB PC_PHONON_LINUX CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/steamaudio/linux-x86/libphonon.so")
+    if(PC_PHONON_LINUX)
+        # Steam Audio's own Apache-2.0 license, written by fetch_steamaudio.sh
+        file(GLOB PC_PHONON_LINUX_LICENSE CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/steamaudio/linux-x86/LICENSE-STEAMAUDIO.md")
+        list(APPEND PC_LINUX_RUNTIME_FILES ${PC_PHONON_LINUX} ${PC_PHONON_LINUX_LICENSE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/steamaudio/THIRDPARTY-STEAMAUDIO.md"
+        )
+    else()
+        message(STATUS "Steam Audio not found (optional HRTF mode); run pc/tools/fetch_steamaudio.sh")
+    endif()
+
+    set(PC_LINUX_COPY_COMMANDS COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin")
+    if(PC_LINUX_RUNTIME_FILES)
+        list(APPEND PC_LINUX_COPY_COMMANDS COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${PC_LINUX_RUNTIME_FILES} "${CMAKE_BINARY_DIR}/bin/")
+    endif()
+    if(PC_BUNDLE_SDL2 AND PC_SDL2_RUNTIME)
+        list(APPEND PC_LINUX_COPY_COMMANDS COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${PC_SDL2_RUNTIME}" "${CMAKE_BINARY_DIR}/bin/libSDL2-2.0.so.0")
+        install(FILES "${PC_SDL2_RUNTIME}" DESTINATION bin RENAME libSDL2-2.0.so.0)
+    endif()
+    add_custom_target(ac_pc_linux_runtime ALL ${PC_LINUX_COPY_COMMANDS}
+        COMMENT "Copying Linux runtime libraries to bin/"
+    )
+    if(PC_LINUX_RUNTIME_FILES)
+        install(FILES ${PC_LINUX_RUNTIME_FILES} DESTINATION bin)
+    endif()
 endif()
 
 # Static link MinGW runtime (no libgcc_s_dw2-1.dll, libstdc++-6.dll, libwinpthread-1.dll)

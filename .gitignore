@@ -21,6 +21,7 @@ orig/*/*
 # Build files
 build/
 build32/
+build-linux32/
 .ninja_*
 build.ninja
 
@@ -55,3 +56,5 @@ include/compiler/gcc/stdlib.h
 
 # Steam Audio runtime (46 MB) - fetched by pc/tools/fetch_steamaudio.ps1
 pc/lib/steamaudio/phonon.dll
+# Linux build of the same - fetched by pc/tools/fetch_steamaudio.sh
+pc/lib/steamaudio/linux-x86/

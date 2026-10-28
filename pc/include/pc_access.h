@@ -35,6 +35,10 @@ void pc_access_speakf(int interrupt, const char* fmt, ...) __attribute__((format
 void pc_access_speak_queued(const char* utf8);
 void pc_access_silence(void);
 void pc_access_speech_repeat(int step_older);
+#ifndef _WIN32
+/* Linux: speaks why the game cannot start (before pc_access_init); 1 = sent. */
+int  pc_access_speak_startup_error(const char* utf8);
+#endif
 
 /* --- audio cues (pc_access_audio.c) --- */
 typedef enum {

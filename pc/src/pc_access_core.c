@@ -195,6 +195,18 @@ void pc_access_speak_queued(const char* text) {
     pca_say(text, 0);
 }
 
+#ifndef _WIN32
+/* A failed start before the window (pc_main.c): the access layer is not up
+ * yet, only the speech started early. Same settings as pca_say. */
+int pc_access_speak_startup_error(const char* text) {
+    if (!g_pc_settings.access_speech || s_mute || !pc_access_speech_available()) {
+        return 0;
+    }
+    pc_access_speech_output(text, 1, 0);
+    return 1;
+}
+#endif
+
 /* ------------------------------------------------------------------------- */
 /* Virtual pad                                                               */
 /* ------------------------------------------------------------------------- */
