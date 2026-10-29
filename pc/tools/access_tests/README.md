@@ -28,6 +28,24 @@ own `rom/`, or an absolute script path.
 Use the normal frame limit (not `--no-framelimit`): dialogue runs in real time, so frame-based
 waits break when the game runs uncapped. Prefer `wait_speech` / `mash ... "text"` over fixed waits.
 
+`press` and `stick` each wait until they are done, so they can't overlap. To keep a button down while
+the stick moves (grabbing and pushing, pulling or turning furniture), use `hold`, which returns at
+once; `release` ends it early. A `press` given during a hold only starts after the hold ends.
+
+```text
+# touching the middle of a piece's south side, facing north: A down for 150 frames
+hold A 150
+wait_speech "Grabbed" 60
+# push north: "Moved ... north" or "Can't push ... north"
+stick 0 80 40
+wait 30
+# push fully east: "Turned ..., now facing ..." or "Can't turn ..."
+stick 80 0 40
+release
+```
+
+Comments (`#`) must be on their own line.
+
 | Script | What it checks |
 |--------|----------------|
 | `t1_boot_title.txt` | Boot, title menu narration, help, repeat |

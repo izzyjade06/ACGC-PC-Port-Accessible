@@ -716,6 +716,9 @@ static struct {
     Uint32 progress_ticks;
     int fails, adv_since_fail;
     int near;               /* the target unit itself is unreachable: the path stops close to it */
+    int near_retried;       /* a "near" arrival close to the target was planned once more */
+    int face;               /* turn to face_yaw on arrival (pca_nav_walk_to_facing) */
+    s16 face_yaw;
 } s_walk;
 
 static struct {
@@ -1052,6 +1055,28 @@ static void walk_arrive(const PCAFrame* f) {
         s_step.stuck_said = 0;
         return;
     }
+    if (s_walk.near && !s_walk.near_retried && abs(s_walk.tx - f->ux) <= 3 && abs(s_walk.tz - f->uz) <= 3) {
+        /* stopped short because the goal looked unreachable from afar (an
+         * unspawned building blocks its whole footprint): things near the
+         * player have spawned by now, so plan once more from here */
+        int ok;
+
+        s_walk.near_retried = 1;
+        edge_invalidate();
+        ok = walk_plan(f->ux, f->uz, 0);
+        if (ok && !s_walk.near && s_walk.len > 0) {
+            pca_log("NAV re-planned on arrival: %d,%d len=%d", s_walk.gx, s_walk.gz, s_walk.len);
+            s_walk.active = 1;
+            return;
+        }
+        if (!ok) {
+            s_walk.near = 1; /* no path from here either: arrive near, as before */
+        }
+    }
+    if (s_walk.face) {
+        turn_start(f, s_walk.face_yaw, TURN_ARRIVE);
+        return;
+    }
     if (s_walk.adjacent || s_walk.near) {
         turn_start(f, yaw_to_point(f, unit_centre(s_walk.tx), unit_centre(s_walk.tz)), TURN_ARRIVE);
         return;
@@ -1324,7 +1349,8 @@ static void walk_update(const PCAFrame* f) {
  * Furniture: its front (FTR_GET_ROTATION, mRmTp_DIRECT_* = S,E,N,W like
  * PCA_DIR_*). Boards and signs only work from the south facing north
  * (m_submenu.c:296-300, ac_sign.c:321-325), buildings have their doors there,
- * so those (and landmarks, structure footprints) prefer the south side. */
+ * so those (and landmarks, structure footprints) prefer the south side. Dig
+ * spots prefer the north side. */
 static int target_prefer(const PCAFrame* f, int tx, int tz) {
     char desc[128];
     mActor_name_t it;
@@ -1344,6 +1370,11 @@ static int target_prefer(const PCAFrame* f, int tx, int tz) {
         case PCA_CAT_DOOR:
         case PCA_CAT_POI:
             return PCA_DIR_S;
+        case PCA_CAT_BURIED:
+            /* digging something up turns you to face south
+             * (m_player_main_get_scoop.c_inc:81-85): from the north the hole
+             * is still in front of you afterwards, ready to fill */
+            return PCA_DIR_N;
         case PCA_CAT_NONE:
             return (desc[0] && !pca_world_unit_walkable(tx, tz)) ? PCA_DIR_S : -1;
         default:
@@ -1371,7 +1402,17 @@ static int door_press_dir(const PCAFrame* f, int tx, int tz) {
     return -1;
 }
 
+static int walk_start(int ux, int uz, int adjacent, const char* label, int face, s16 face_yaw);
+
 int pca_nav_walk_to(int ux, int uz, int adjacent, const char* label) {
+    return walk_start(ux, uz, adjacent, label, 0, 0);
+}
+
+int pca_nav_walk_to_facing(int ux, int uz, s16 yaw, const char* label) {
+    return walk_start(ux, uz, 0, label, 1, yaw);
+}
+
+static int walk_start(int ux, int uz, int adjacent, const char* label, int face, s16 face_yaw) {
     const PCAFrame* f = &g_pca;
     char buf[192];
     int empty;
@@ -1402,8 +1443,11 @@ int pca_nav_walk_to(int ux, int uz, int adjacent, const char* label) {
     s_walk.tz = uz;
     s_walk.fails = 0;
     s_walk.adv_since_fail = 0;
+    s_walk.near_retried = 0;
+    s_walk.face = face;
+    s_walk.face_yaw = face_yaw;
     s_walk.prefer = s_walk.adjacent ? target_prefer(f, ux, uz) : -1;
-    s_walk.press_dir = s_walk.adjacent ? -1 : door_press_dir(f, ux, uz);
+    s_walk.press_dir = (s_walk.adjacent || face) ? -1 : door_press_dir(f, ux, uz);
     s_nav_scene = f->scene;
     dyn_clear();
     edge_invalidate();
@@ -1429,7 +1473,9 @@ int pca_nav_walk_to(int ux, int uz, int adjacent, const char* label) {
     empty = s_walk.len == 0;
     walk_press_own_unit(f); /* already there: still lean toward the target */
     if (s_walk.len == 0) {
-        if (s_walk.adjacent || s_walk.near) {
+        if (s_walk.face) {
+            turn_start(f, s_walk.face_yaw, TURN_ARRIVE);
+        } else if (s_walk.adjacent || s_walk.near) {
             turn_start(f, yaw_to_point(f, unit_centre(ux), unit_centre(uz)), TURN_ARRIVE);
         } else {
             pca_say("Already here", PCA_F_INTERRUPT | PCA_F_USER);
@@ -1535,6 +1581,8 @@ static void step_begin(const PCAFrame* f, int dir, int nx, int nz) {
     s_walk.prefer = -1;
     s_walk.press_dir = -1;
     s_walk.press = 0;
+    s_walk.face = 0;
+    s_walk.near = 0;
     s_walk.px[0] = (s16)nx;
     s_walk.pz[0] = (s16)nz;
     s_walk.len = 1;
@@ -1720,6 +1768,13 @@ static int cursor_line(const PCAFrame* f, const CurInfo* ci, char* text, int siz
                         off);
     }
     if (ci->walkable) {
+        /* plain grass and any floor are "Empty"; other ground outdoors says
+         * what it is (stone pavement can't be dug, sand, dirt) */
+        if (!f->indoors && ci->terr[0] && strcmp(ci->terr, "grass") != 0) {
+            snprintf(name, sizeof(name), "%s", ci->terr);
+            cap_first(name);
+            return snprintf(text, size, "%s, %s", name, off);
+        }
         return snprintf(text, size, "Empty, %s", off);
     }
     if (ci->terr[0]) {

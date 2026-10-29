@@ -3,9 +3,11 @@
  * bite assists), bug catching (net beacon, species, nervousness), bees,
  * mosquitoes, pitfalls, tree shaking and axes, money rocks, balloon presents,
  * snowmen and radio exercise. Indoors: furniture use (tap A), grab (hold A),
- * push, pull, turn and their "can't" buzzes, sitting and lying down, plus a
- * one-time hint in the player's own house (gaps.md G5). F1 help for the tool
- * in hand or the current action is registered with core.
+ * push, pull, turn and their "can't" buzzes, why a press did nothing (not
+ * touching), picking up (B), where a dropped piece landed, sitting and lying
+ * down, wallpaper and carpet changes, plus a one-time hint in the player's own
+ * house (gaps.md G5). F1 help for the tool in hand or the current action is
+ * registered with core.
  *
  * Everything is polled once per frame after the game frame (pc_access_core.c).
  * Fish run after the bobber inside a frame (actor part CONTROL after BG), so
@@ -20,6 +22,7 @@
 #include "pc_keybindings.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <dolphin/pad.h>
@@ -40,7 +43,10 @@
 #include "m_room_type.h"
 #include "m_collision_bg.h"
 #include "m_scene_table.h"
+#include "m_submenu.h"
+#include "sys_math.h"
 #include "ac_my_room.h"
+#include "ac_my_indoor.h"
 #include "ac_uki.h"
 #include "ac_gyoei.h"
 #include "ac_insect_h.h"
@@ -128,6 +134,11 @@ typedef struct {
 typedef struct {
     int prev_idx;
 
+    /* fishing: facing at the last cast; F asked for the cast hint */
+    s16 cast_yaw;
+    int cast_yaw_valid;
+    int cast_hint_pending;
+
     /* bugs */
     int bug_key[aINS_ACTOR_NUM];        /* type + 1 of each slot last frame (0 = empty) */
     int bug_announced[aINS_ACTOR_NUM];  /* species spoken for this slot */
@@ -145,6 +156,31 @@ typedef struct {
     Uint32 slowdown_next;
     int slowdown_level;   /* 0 quiet, 1 "slow down" said, 2 "stop" said (until slowdown_next) */
     int slowdown_tip_given;
+    Uint32 bug_said_ticks;              /* in-range line spoken: warnings soon after queue behind it */
+    int bug_shake_warned[aINS_ACTOR_NUM];/* "Space would shake the tree" spoken this approach */
+    Uint32 net_miss_ticks;              /* "Missed" spoken */
+
+    /* shovel */
+    int knock_ux, knock_uz;   /* player unit when the shovel bounced */
+    int knock_frames;         /* frames left to notice the knockback crossing a unit */
+    int hole_ux, hole_uz;     /* hole of the last dig-up: the show pose turns the player */
+    int hole_pending;
+    int putin_ux, putin_uz;   /* hole being filled with an item (Bury / Plant) */
+    u16 putin_item;
+    int putin_pending;
+
+    /* planting from the pockets without a hole */
+    u16 plant_snap[9];
+    int plant_cx, plant_cz;
+    int plant_snap_valid;
+    Uint32 plant_watch_until;
+
+    /* equipment outside menus (PC D-pad tool keys) */
+    int equip_valid;
+    u16 prev_equip;
+    Uint32 equip_quiet_until;
+    int dpad_kind;            /* 1 put away, 2 switch: pressed, not answered yet */
+    int dpad_frames;
 
     /* bees */
     int bee_present;
@@ -436,9 +472,122 @@ static void fmt_tiles(char* out, int size, float v) {
     }
 }
 
-/* Describes every shadow relative to the bobber in compass terms (camera
- * north, same wording as the rest of the layer), in half tiles:
- * "Large shadow, 1.5 north, 2 west of the bobber, facing it". Returns count. */
+/* Search area class per fish type: gyoei_type[].search_area (src/actor/ac_gyoei_type.c_inc). */
+static const u8 s_fish_search[aGYO_TYPE_EXTENDED_NUM] = {
+    3, 3, 2, 2, 3, 3, 2, 1, 4, 2, /* crucian carp .. giant catfish */
+    2, 2, 3, 3, 2, 3, 3, 2, 1, 1, /* giant snakehead .. large char */
+    2, 1, 2, 2, 4, 3, 1, 2, 2, 2, /* rainbow trout .. guppy */
+    2, 2, 4, 4, 2, 2, 3, 2, 2, 1, /* pop-eyed goldfish .. arapaima */
+    1, 1, 2, 2, 2,                /* whale, can, boot, tire, salmon (2nd program) */
+};
+/* aGYO_search_area / aGYO_search_angle by rod (ac_gyo_test.c:50-58, same in ac_gyo_kaseki.c) */
+static const float s_search_dist[5] = { 40.0f, 40.0f, 40.0f, 50.0f, 60.0f };
+static const float s_search_deg[2][5] = {
+    { 3.0f, 7.0f, 30.0f, 50.0f, 180.0f },
+    { 7.5f, 15.0f, 40.0f, 60.0f, 180.0f },
+};
+
+enum { FS_SEES, FS_FAR, FS_SIDE, FS_AWAY };
+
+/* Would this fish notice a bobber at (bx, by, bz)? aGTT_search_Uki (ac_gyo_test.c:333-338):
+ * 3D distance under its search area (1 to 1.5 tiles), |dy| < 10 and the bobber inside the
+ * cone round its nose (7 to 50 degrees by species). *any_dir: it looks all round. */
+static int fish_sight(const aGYO_CTRL_ACTOR* c, float bx, float by, float bz, int* any_dir) {
+    const ACTOR* fa = &c->tools_class.actor_class;
+    int area = (c->gyo_type >= 0 && c->gyo_type < aGYO_TYPE_EXTENDED_NUM) ? s_fish_search[c->gyo_type] : 2;
+    int rod = equipped_item() == ITM_GOLDEN_ROD;
+    float dx = bx - fa->world.position.x;
+    float dy = by - fa->world.position.y;
+    float dz = bz - fa->world.position.z;
+    int cone = (int)(s_search_deg[rod][area] * (65536.0f / 360.0f));
+    s16 diff = (s16)(yaw_to(fa->world.position.x, fa->world.position.z, bx, bz) - fa->shape_info.rotation.y);
+    int in_cone = diff > -cone && diff < cone;
+    int in_range = sqrtf(dx * dx + dy * dy + dz * dz) < s_search_dist[area] && fabsf(dy) < 10.0f;
+
+    *any_dir = area == 4;
+    if (in_cone) {
+        return in_range ? FS_SEES : FS_FAR;
+    }
+    return in_range ? FS_SIDE : FS_AWAY;
+}
+
+/* One shadow relative to a point in compass terms (camera north), in half tiles:
+ * "Large shadow, 1.5 north, 2 west of the bobber, facing it, in range". ref names the
+ * point. splash: 1 the bobber just landed there (a scare is claimed only when the fish
+ * really fled: at < 60 FPS the bobber can clear hit_water_flag before the fish sees it),
+ * 2 a cast would land there (ac_gyo_test.c:323: flees within 17 / 22 units). */
+static void fish_line(const aGYO_CTRL_ACTOR* c, float rx, float ry, float rz, int splash, const char* ref,
+                      char* out, int size) {
+    const ACTOR* fa = &c->tools_class.actor_class;
+    float dx = fa->world.position.x - rx;
+    float dz = fa->world.position.z - rz;
+    float dy = fa->world.position.y - ry;
+    float ns = dz / UNIT_F; /* +south */
+    float ew = dx / UNIT_F; /* +east */
+    int has_ns = fabsf(ns) >= 0.25f;
+    int has_ew = fabsf(ew) >= 0.25f;
+    float escape = (c->size_type <= aGYO_SIZE_XS) ? 17.0f : 22.0f;
+    char ns_txt[16], ew_txt[16], name[64], spot[96], face[48], scare[48];
+
+    fmt_tiles(ns_txt, sizeof(ns_txt), fabsf(ns));
+    fmt_tiles(ew_txt, sizeof(ew_txt), fabsf(ew));
+    if (has_ns && has_ew) {
+        snprintf(spot, sizeof(spot), "%s %s, %s %s of %s", ns_txt, ns < 0 ? "north" : "south", ew_txt,
+                 ew < 0 ? "west" : "east", ref);
+    } else if (has_ns) {
+        snprintf(spot, sizeof(spot), "%s %s of %s", ns_txt, ns < 0 ? "north" : "south", ref);
+    } else if (has_ew) {
+        snprintf(spot, sizeof(spot), "%s %s of %s", ew_txt, ew < 0 ? "west" : "east", ref);
+    } else {
+        snprintf(spot, sizeof(spot), "right at %s", ref);
+    }
+
+    scare[0] = '\0';
+    if (sqrtf(dx * dx + dz * dz + dy * dy) < escape) {
+        if (splash == 2) {
+            snprintf(scare, sizeof(scare), ". Too close, the splash would scare it");
+        } else if (splash == 1 && fish_escaping(c)) {
+            snprintf(scare, sizeof(scare), ". Too close, the splash scared it");
+        }
+    }
+
+    /* the verdict of the game's own notice test, not just the nose direction */
+    face[0] = '\0';
+    if ((has_ns || has_ew) && !scare[0]) {
+        int any = 0;
+        const char* nose = compass8(fa->shape_info.rotation.y);
+
+        switch (fish_sight(c, rx, ry, rz, &any)) {
+            case FS_SEES:
+                snprintf(face, sizeof(face), any ? ", in range" : ", facing it, in range");
+                break;
+            case FS_FAR:
+                snprintf(face, sizeof(face), any ? ", too far to notice it" : ", facing it but too far");
+                break;
+            case FS_SIDE:
+                snprintf(face, sizeof(face), ", close but facing %s", nose);
+                break;
+            default:
+                snprintf(face, sizeof(face), ", facing %s", nose);
+                break;
+        }
+    }
+
+    snprintf(name, sizeof(name), "%s shadow", c->size_type >= 0 && c->size_type < aGYO_SIZE_NUM
+                                                  ? s_size_names[c->size_type]
+                                                  : "Fish");
+    if (g_pc_settings.access_spoilers && c->gyo_type >= 0 && c->gyo_type < aGYO_TYPE_NUM) {
+        char species[48];
+        pca_text_item_name(species, sizeof(species), (u16)(ITM_FISH_START + c->gyo_type));
+        if (species[0]) {
+            int k = (int)strlen(name);
+            snprintf(name + k, sizeof(name) - k, " (%s)", species);
+        }
+    }
+    snprintf(out, size, "%s, %s%s%s", name, spot, face, scare);
+}
+
+/* Describes every shadow relative to the bobber (fish_line). Returns count. */
 static int fish_describe(const PCAFrame* f, const UKI_ACTOR* uki, GYOEI_ACTOR* gy, int landing, char* out,
                          int size) {
     const ACTOR* ua = &uki->actor_class;
@@ -446,14 +595,13 @@ static int fish_describe(const PCAFrame* f, const UKI_ACTOR* uki, GYOEI_ACTOR* g
     float bz = ua->world.position.z;
     int n = 0, count = 0, far = 0;
 
+    (void)f;
     out[0] = '\0';
     for (int i = 0; gy != NULL && i < aGYO_MAX_GYOEI; i++) {
         const aGYO_CTRL_ACTOR* c = &gy->ctrl[i];
         const ACTOR* fa = &c->tools_class.actor_class;
-        float dx, dz, dy, ns, ew, dist3;
-        char ns_txt[16], ew_txt[16], name[64], spot[96], face[32], scare[48];
-        int has_ns, has_ew;
-        s16 to_bobber, diff;
+        float dx, dz;
+        char line[256];
 
         if (!c->exist || c->draw_type != aGYO_DRAW_TYPE_GYOEI) {
             continue;
@@ -464,63 +612,12 @@ static int fish_describe(const PCAFrame* f, const UKI_ACTOR* uki, GYOEI_ACTOR* g
         }
         dx = fa->world.position.x - bx;
         dz = fa->world.position.z - bz;
-        dy = fa->world.position.y - ua->world.position.y;
         if (dx * dx + dz * dz > (10.0f * UNIT_F) * (10.0f * UNIT_F)) {
             far++;
             continue;
         }
-        ns = dz / UNIT_F; /* +south */
-        ew = dx / UNIT_F; /* +east */
-        has_ns = fabsf(ns) >= 0.25f;
-        has_ew = fabsf(ew) >= 0.25f;
-        fmt_tiles(ns_txt, sizeof(ns_txt), fabsf(ns));
-        fmt_tiles(ew_txt, sizeof(ew_txt), fabsf(ew));
-
-        if (has_ns && has_ew) {
-            snprintf(spot, sizeof(spot), "%s %s, %s %s of the bobber", ns_txt, ns < 0 ? "north" : "south", ew_txt,
-                     ew < 0 ? "west" : "east");
-        } else if (has_ns) {
-            snprintf(spot, sizeof(spot), "%s %s of the bobber", ns_txt, ns < 0 ? "north" : "south");
-        } else if (has_ew) {
-            snprintf(spot, sizeof(spot), "%s %s of the bobber", ew_txt, ew < 0 ? "west" : "east");
-        } else {
-            snprintf(spot, sizeof(spot), "right at the bobber");
-        }
-
-        /* the fish only notices a bobber in front of its nose (search cone,
-         * ac_gyo_test.c:333): say "facing it", else which way the nose points */
-        face[0] = '\0';
-        to_bobber = yaw_to(fa->world.position.x, fa->world.position.z, bx, bz);
-        diff = (s16)(to_bobber - fa->shape_info.rotation.y);
-        if (has_ns || has_ew) {
-            if (diff > -0x2400 && diff < 0x2400) {
-                snprintf(face, sizeof(face), ", facing it");
-            } else {
-                snprintf(face, sizeof(face), ", facing %s", compass8(fa->shape_info.rotation.y));
-            }
-        }
-
-        /* splash scare: the fish flees if the bobber lands this close (ac_gyo_test.c:323).
-         * Only claimed when the fish really switched to ESCAPE (at < 60 FPS the bobber
-         * can clear hit_water_flag before the fish sees it). */
-        scare[0] = '\0';
-        dist3 = sqrtf(dx * dx + dz * dz + dy * dy);
-        if (landing && dist3 < ((c->size_type <= aGYO_SIZE_XS) ? 17.0f : 22.0f) && fish_escaping(c)) {
-            snprintf(scare, sizeof(scare), ". Too close, the splash scared it");
-        }
-
-        snprintf(name, sizeof(name), "%s shadow", c->size_type >= 0 && c->size_type < aGYO_SIZE_NUM
-                                                      ? s_size_names[c->size_type]
-                                                      : "Fish");
-        if (g_pc_settings.access_spoilers && c->gyo_type >= 0 && c->gyo_type < aGYO_TYPE_NUM) {
-            char species[48];
-            pca_text_item_name(species, sizeof(species), (u16)(ITM_FISH_START + c->gyo_type));
-            if (species[0]) {
-                int k = (int)strlen(name);
-                snprintf(name + k, sizeof(name) - k, " (%s)", species);
-            }
-        }
-        n += snprintf(out + n, size - n, "%s%s, %s%s%s", count ? ". " : "", name, spot, face, scare);
+        fish_line(c, bx, ua->world.position.y, bz, landing ? 1 : 0, "the bobber", line, sizeof(line));
+        n += snprintf(out + n, size - n, "%s%s", count ? ". " : "", line);
         if (n >= size) {
             n = size - 1;
         }
@@ -534,6 +631,145 @@ static int fish_describe(const PCAFrame* f, const UKI_ACTOR* uki, GYOEI_ACTOR* g
         snprintf(out + n, size - n, ". %d distant shadow%s out of reach", far, far > 1 ? "s" : "");
     }
     return count;
+}
+
+static int rod_equipped(void) {
+    int e = equipped_item();
+    return e == ITM_ROD || e == ITM_GOLDEN_ROD;
+}
+
+/* The game's cast test (m_player_main_ready_rod.c_inc:69-117), read-only: 5 probes
+ * round the point 100 units ahead must be water with no moving platform and less than
+ * 60 units above the player. 1 with the landing point if a cast lands. */
+static int cast_landing(float x, float y, float z, s16 yaw, xyz_t* land) {
+    static const float add_x[5] = { 0.0f, -10.0f, 10.0f, -10.0f, 10.0f };
+    static const float add_z[5] = { 0.0f, 10.0f, 10.0f, -10.0f, -10.0f };
+    xyz_t pos;
+
+    pos.x = x + sin_s(yaw) * 100.0f;
+    pos.y = 0.0f;
+    pos.z = z + cos_s(yaw) * 100.0f;
+    for (int i = 0; i < 5; i++) {
+        xyz_t w = pos;
+        f32 move_h;
+
+        w.x += add_x[i];
+        w.z += add_z[i];
+        if (mCoBG_GetMoveBgHeight(&move_h, &w) != -1 ||
+            !mCoBG_CheckWaterAttribute(mCoBG_Wpos2BgAttribute_Original(w)) ||
+            mCoBG_GetWaterHeight_File(w, __FILE__, __LINE__) - y >= 60.0f) {
+            return 0;
+        }
+    }
+    pos.y = mCoBG_GetWaterHeight_File(pos, __FILE__, __LINE__);
+    if (pos.y - y >= 60.0f) {
+        return 0;
+    }
+    *land = pos;
+    return 1;
+}
+
+/* Any water unit within r units of a world point (is the player fishing at all?). */
+static int water_near(float x, float z, int r) {
+    int cx = (int)(x / UNIT_F);
+    int cz = (int)(z / UNIT_F);
+
+    for (int uz = cz - r; uz <= cz + r; uz++) {
+        for (int ux = cx - r; ux <= cx + r; ux++) {
+            xyz_t w;
+
+            if (ux < 0 || uz < 0) {
+                continue;
+            }
+            w.x = ux * UNIT_F + UNIT_F / 2.0f;
+            w.y = 0.0f;
+            w.z = uz * UNIT_F + UNIT_F / 2.0f;
+            if (mCoBG_CheckWaterAttribute(mCoBG_Wpos2BgAttribute_Original(w))) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int cast_predict(GAME_PLAY* play, float x, float y, float z, s16 yaw, char* out, int size) {
+    GYOEI_ACTOR* gy = (GYOEI_ACTOR*)find_actor(play, mAc_PROFILE_GYOEI, ACTOR_PART_CONTROL);
+    const aGYO_CTRL_ACTOR* best = NULL;
+    float best_d = (4.0f * UNIT_F) * (4.0f * UNIT_F);
+    char water[48], line[256];
+    xyz_t land;
+    int any = 0;
+
+    out[0] = '\0';
+    if (!cast_landing(x, y, z, yaw, &land)) {
+        snprintf(out, size, "Cast misses, no water 2 and a half tiles ahead");
+        return PCA_CAST_DRY;
+    }
+    pca_world_terrain_name((int)(land.x / UNIT_F), (int)(land.z / UNIT_F), water, sizeof(water));
+    for (int i = 0; gy != NULL && i < aGYO_MAX_GYOEI; i++) {
+        const aGYO_CTRL_ACTOR* c = &gy->ctrl[i];
+        const ACTOR* fa = &c->tools_class.actor_class;
+        float dx = fa->world.position.x - land.x;
+        float dz = fa->world.position.z - land.z;
+
+        if (c->exist && c->draw_type == aGYO_DRAW_TYPE_GYOEI && !fish_unreachable(c) && dx * dx + dz * dz < best_d) {
+            best_d = dx * dx + dz * dz;
+            best = c;
+        }
+    }
+    if (best == NULL) {
+        snprintf(out, size, "Cast lands in the %s", water[0] ? water : "water");
+        return PCA_CAST_WATER;
+    }
+    fish_line(best, land.x, land.y, land.z, 2, "where it lands", line, sizeof(line));
+    snprintf(out, size, "Cast lands in the %s. %s", water[0] ? water : "water", line);
+    {
+        const xyz_t* fp = &best->tools_class.actor_class.world.position;
+        float dx = fp->x - land.x, dy = fp->y - land.y, dz = fp->z - land.z;
+
+        if (sqrtf(dx * dx + dy * dy + dz * dz) < ((best->size_type <= aGYO_SIZE_XS) ? 17.0f : 22.0f)) {
+            return PCA_CAST_SCARE;
+        }
+    }
+    return fish_sight(best, land.x, land.y, land.z, &any) == FS_SEES ? PCA_CAST_SEEN : PCA_CAST_UNSEEN;
+}
+
+int pca_mech_cast_predict(float x, float y, float z, s16 yaw, char* out, int size) {
+    char tmp[320];
+
+    if (out == NULL || size <= 0) {
+        out = tmp;
+        size = (int)sizeof(tmp);
+    }
+    out[0] = '\0';
+    if (g_pca.game_class != PCA_GAME_PLAY || g_pca.play == NULL || g_pca.indoors || gamePT == NULL ||
+        (GAME*)g_pca.play != gamePT) {
+        return PCA_CAST_NONE;
+    }
+    return cast_predict(g_pca.play, x, y, z, yaw, out, size);
+}
+
+/* F with a rod out and no line in the water: after the world module names the faced
+ * tile, say where a cast from here lands (F checks the next tile, the cast a point 2.5
+ * tiles ahead). Quiet far from water. */
+static void cast_hint_update(const PCAFrame* f) {
+    char buf[320];
+    int code;
+
+    if (!S.cast_hint_pending) {
+        return;
+    }
+    S.cast_hint_pending = 0;
+    if (!f->player_free || f->indoors || !rod_equipped()) {
+        return;
+    }
+    code = cast_predict(f->play, f->px, f->py, f->pz, f->yaw, buf, sizeof(buf));
+    if (code == PCA_CAST_DRY &&
+        !water_near(f->px + sin_s(f->yaw) * 100.0f, f->pz + cos_s(f->yaw) * 100.0f, 3)) {
+        return;
+    }
+    pca_say(buf, PCA_F_USER); /* queued behind the facing read */
+    pca_log("MECH cast hint %d", code);
 }
 
 static void fish_bite_cue(float pan, const char* src) {
@@ -683,6 +919,11 @@ static int fish_read(const PCAFrame* f) {
     if (uki == NULL || uki->status != aUKI_STATUS_FLOAT || f->main_index != mPlayer_INDEX_RELAX_ROD) {
         return 0;
     }
+    if (uki->gyo_command == 2) {
+        /* the bite window is open: no shadow list, it would outlast the window */
+        pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "Bite! Press %s", a_key());
+        return 1;
+    }
     gy = (GYOEI_ACTOR*)find_actor(f->play, mAc_PROFILE_GYOEI, ACTOR_PART_CONTROL);
     fish_describe(f, uki, gy, 0, buf, sizeof(buf));
     if (uki->gyo_command == 1) {
@@ -805,6 +1046,51 @@ static int ins_player_on_good_side(const PCAFrame* f, const aINS_INSECT_ACTOR* i
     return d >= -0x4000 && d <= 0x4000;
 }
 
+/* A fresh A press here shakes a tree instead of readying the net: a collideable tree
+ * among the 8 neighbours, its centre under 1 tile away, level within 10 and within 45
+ * degrees of the facing (Player_actor_Get_shake_tree_position_and_itemNo,
+ * m_player_common.c_inc:6158-6240; it outranks ready_net). Read-only. */
+static int shake_tree_ahead(const PCAFrame* f, int* tux, int* tuz) {
+    int best = 0x2000; /* 45 degrees */
+    int found = 0;
+
+    for (int dz = -1; dz <= 1; dz++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int ux = f->ux + dx;
+            int uz = f->uz + dz;
+            mActor_name_t* fg;
+            xyz_t c;
+            float ox, oz;
+            int ang;
+
+            if ((dx == 0 && dz == 0) || ux < 0 || uz < 0) {
+                continue;
+            }
+            fg = mFI_UtNum2UtFG(ux, uz);
+            if (fg == NULL || !IS_ITEM_COLLIDEABLE_TREE(*fg)) {
+                continue;
+            }
+            c.x = ux * UNIT_F + UNIT_F / 2.0f;
+            c.y = 0.0f;
+            c.z = uz * UNIT_F + UNIT_F / 2.0f;
+            ox = c.x - f->px;
+            oz = c.z - f->pz;
+            if (ox * ox + oz * oz >= UNIT_F * UNIT_F ||
+                fabsf(mCoBG_GetBgY_OnlyCenter_FromWpos2(c, 0.0f) - f->py) > 10.0f) {
+                continue;
+            }
+            ang = abs((s16)(yaw_to(f->px, f->pz, c.x, c.z) - f->yaw));
+            if (ang < best) {
+                best = ang;
+                *tux = ux;
+                *tuz = uz;
+                found = 1;
+            }
+        }
+    }
+    return found;
+}
+
 static int player_catching_bug(int idx) {
     return idx == mPlayer_INDEX_SWING_NET || idx == mPlayer_INDEX_PULL_NET || idx == mPlayer_INDEX_NOTICE_NET ||
            idx == mPlayer_INDEX_PUTAWAY_NET;
@@ -823,6 +1109,7 @@ static void bugs_reset(void) {
     memset(S.mosq_state, 0, sizeof(S.mosq_state));
     memset(S.mosq_prev_action, 0, sizeof(S.mosq_prev_action));
     memset(S.bug_side_warned, 0, sizeof(S.bug_side_warned));
+    memset(S.bug_shake_warned, 0, sizeof(S.bug_shake_warned));
     S.bug_target = -1;
     S.pat_slot = -1;
 }
@@ -839,7 +1126,7 @@ static void mosquito_update(const PCAFrame* f, int i, const aINS_INSECT_ACTOR* i
         }
         pca_log("MECH mosquito attack wait");
         S.mosq_state[i] = 2;
-    } else if (S.mosq_state[i] == 0 && dist < 6.0f * UNIT_F && !ins_fleeing(ins)) {
+    } else if (S.mosq_state[i] == 0 && dist < 6.0f * UNIT_F && !ins_fleeing(ins) && !pca_ambient_paused()) {
         char off[64];
         offset_to_pos(f, ins->tools_actor.actor_class.world.position.x, ins->tools_actor.actor_class.world.position.z,
                       off, sizeof(off));
@@ -882,34 +1169,51 @@ static void bug_nervous(const PCAFrame* f, int slot, const aINS_INSECT_ACTOR* in
      * steps. "Stop" may follow a recent "Slow down" (level 1 -> 2). */
     if (rate > 25.0f && pat >= 20.0f && player_moving(f->main_index) &&
         (S.slowdown_level == 0 || (pat >= 60.0f && S.slowdown_level < 2))) {
+        /* every step adds stress whatever the speed (aINS_get_stress_sub,
+         * ac_insect_move.c_inc:117-150): only stopping calms it. Slow walking just
+         * gives time to react, so it is only suggested to a player at full tilt. */
+        int fast = f->game != NULL && f->game->mcon.adjusted_pR > 0.6f;
+        /* right after the species line, queue behind it instead of cutting it off */
+        int flags = PCA_F_AMBIENT;
+
+        if (f->ticks - S.bug_said_ticks < 3000) {
+            pc_access_cue(PC_ACCESS_CUE_ALERT, 0.0f);
+        } else {
+            flags |= PCA_F_INTERRUPT;
+        }
         S.slowdown_level = pat >= 60.0f ? 2 : 1;
         if (!S.slowdown_tip_given && S.slowdown_level == 1) {
-            if (slow_walk_available()) {
-                pca_sayf(PCA_F_AMBIENT | PCA_F_INTERRUPT,
-                         "Slow down, it's getting nervous. Hold Right Shift to walk slowly, or hold %s to creep with "
-                         "the net. Stand still to calm it.",
+            if (fast && slow_walk_available()) {
+                pca_sayf(flags,
+                         "It's getting nervous. Stop to let it calm, then come closer slowly: hold Right Shift, or "
+                         "hold %s to creep with the net.",
                          a_key());
             } else {
-                pca_sayf(PCA_F_AMBIENT | PCA_F_INTERRUPT,
-                         "Slow down, it's getting nervous. Hold %s to creep with the net, or step closer in short "
-                         "taps. Stand still to calm it.",
+                pca_sayf(flags,
+                         "It's getting nervous. Stop to let it calm, then come closer in short steps, or hold %s to "
+                         "creep with the net.",
                          a_key());
             }
             S.slowdown_tip_given = 1;
             S.slowdown_next = f->ticks + 5000;
         } else {
-            pca_say(pat >= 60.0f ? "Stop, it's about to flee" : "Slow down", PCA_F_AMBIENT | PCA_F_INTERRUPT);
+            pca_say(pat >= 60.0f ? "Stop, it's about to flee" : (fast ? "Slow down" : "Stop, let it calm"), flags);
             S.slowdown_next = f->ticks + 2000;
         }
         pca_log("MECH bug nervous: patience %.0f rate %.0f/s", pat, rate);
     }
 }
 
-static void bugs_update(const PCAFrame* f, GAME_PLAY* play) {
+static void bugs_update(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
     aINS_CTRL_ACTOR* ctrl = (aINS_CTRL_ACTOR*)find_actor(play, mAc_PROFILE_INSECT, ACTOR_PART_CONTROL);
     int net = net_equipped();
     int best = -1;
     float best_d = 1e9f;
+    /* the bug in the net stays a live actor until the catch text closes (the game
+     * spares it the same way, ac_insect_move.c_inc:261-279) */
+    uintptr_t netted = pl->Get_item_net_catch_label_proc != NULL
+                           ? (uintptr_t)pl->Get_item_net_catch_label_proc((ACTOR*)pl)
+                           : 0;
 
     if (ctrl == NULL) {
         bugs_reset();
@@ -930,6 +1234,7 @@ static void bugs_update(const PCAFrame* f, GAME_PLAY* play) {
             S.mosq_state[i] = 0;
             S.mosq_prev_action[i] = -1;
             S.bug_side_warned[i] = 0;
+            S.bug_shake_warned[i] = 0;
             if (S.bug_target == i) {
                 S.bug_target = -1;
             }
@@ -940,16 +1245,18 @@ static void bugs_update(const PCAFrame* f, GAME_PLAY* play) {
         dx = a->world.position.x - f->px;
         dz = a->world.position.z - f->pz;
         dist = sqrtf(dx * dx + dz * dz);
-        catchable = ins_catchable(ins);
+        catchable = ins_catchable(ins) && (netted == 0 || netted != (uintptr_t)ins);
 
         if (ins->type == aINS_INSECT_TYPE_MOSQUITO) {
             mosquito_update(f, i, ins, dist);
         }
 
-        /* the announced bug ran off */
+        /* the announced bug ran off. Not ambient: an auto-walk pause would drop it.
+         * It follows a "Missed" instead of cutting it off. */
         if (net && S.bug_announced[i] && S.bug_catchable[i] && !catchable && ins_fleeing(ins) &&
             dist < 10.0f * UNIT_F && !player_catching_bug(f->main_index)) {
-            pca_say(ins_flies(ins) ? "It flew away" : "It got away", PCA_F_AMBIENT | PCA_F_INTERRUPT);
+            pca_say(ins_flies(ins) ? "It flew away" : "It got away",
+                    f->ticks - S.net_miss_ticks < 1000 ? 0 : PCA_F_INTERRUPT);
             pca_log("MECH bug %d (type %d) fled, patience %.0f", i, ins->type, ins->patience);
             S.bug_announced[i] = 0;
         }
@@ -978,30 +1285,63 @@ static void bugs_update(const PCAFrame* f, GAME_PLAY* play) {
             S.bug_next_beacon = f->ticks + 700;
         }
         if (best_d <= 4.0f * UNIT_F) {
-            if (!S.bug_announced[best]) {
+            int said = 0;
+
+            /* an auto-walk pauses ambient speech (it would be dropped): wait for it */
+            if (!S.bug_announced[best] && !pca_ambient_paused()) {
                 char name[48], off[64];
                 ins_name(ins, name, sizeof(name));
                 capitalize(name);
                 offset_to_pos(f, a->world.position.x, a->world.position.z, off, sizeof(off));
                 if (ins_facing_matters(ins)) {
-                    /* visible to a sighted player: which way the bug on the trunk faces */
-                    pca_sayf(PCA_F_AMBIENT, "%s, %s. Catch it from its %s side", name, off,
-                             compass8(a->world.angle.y));
+                    /* visible to a sighted player: which way the bug on the trunk faces. Already
+                     * close on the wrong side: in the same line, not a second one cutting it off */
+                    int wrong = best_d <= 2.5f * UNIT_F && !ins_player_on_good_side(f, ins);
+
+                    pca_sayf(PCA_F_AMBIENT, "%s, %s. Catch it from its %s side%s", name, off,
+                             compass8(a->world.angle.y), wrong ? ". You are on the wrong side" : "");
+                    if (wrong) {
+                        S.bug_side_warned[best] = 1;
+                        S.side_next = f->ticks + 4000;
+                    }
                 } else {
                     pca_sayf(PCA_F_AMBIENT, "%s, %s", name, off);
                 }
                 pca_log("MECH bug %d in range: type %d at %.0f units", best, ins->type, best_d);
                 S.bug_announced[best] = 1;
+                S.bug_said_ticks = f->ticks;
+                said = 1;
             }
             /* tree bugs cannot be netted from behind: warn once per approach */
             if (ins_facing_matters(ins) && best_d <= 2.5f * UNIT_F) {
                 if (ins_player_on_good_side(f, ins)) {
                     S.bug_side_warned[best] = 0;
-                } else if (!S.bug_side_warned[best] && (Sint32)(f->ticks - S.side_next) >= 0) {
-                    pca_sayf(PCA_F_AMBIENT | PCA_F_INTERRUPT, "Wrong side, circle to its %s side",
-                             compass8(a->world.angle.y));
+                } else if (!said && !S.bug_side_warned[best] && (Sint32)(f->ticks - S.side_next) >= 0) {
+                    pca_sayf(f->ticks - S.bug_said_ticks < 3000 ? PCA_F_AMBIENT : PCA_F_AMBIENT | PCA_F_INTERRUPT,
+                             "Wrong side, circle to its %s side", compass8(a->world.angle.y));
                     S.bug_side_warned[best] = 1;
                     S.side_next = f->ticks + 4000;
+                    said = 1;
+                }
+            }
+            /* right at the trunk a fresh press shakes the tree and scares the bug; holding
+             * the net first skips that check. Once per approach. */
+            if (ins_facing_matters(ins)) {
+                int tux = 0, tuz = 0;
+                int bux = (int)(a->world.position.x / UNIT_F);
+                int buz = (int)(a->world.position.z / UNIT_F);
+
+                if (best_d > 2.5f * UNIT_F) {
+                    S.bug_shake_warned[best] = 0;
+                } else if (!said && !S.bug_shake_warned[best] && f->main_index != mPlayer_INDEX_READY_NET &&
+                           f->main_index != mPlayer_INDEX_READY_WALK_NET && shake_tree_ahead(f, &tux, &tuz) &&
+                           abs(tux - bux) <= 1 && abs(tuz - buz) <= 1) {
+                    /* queued, not interrupting, right after the species line */
+                    pca_sayf(f->ticks - S.bug_said_ticks < 3000 ? PCA_F_AMBIENT : PCA_F_AMBIENT | PCA_F_INTERRUPT,
+                             "Too close: %s here shakes the tree. Step back, hold %s, then creep in", a_key(),
+                             a_key());
+                    S.bug_shake_warned[best] = 1;
+                    pca_log("MECH bug %d: shake-tree warning", best);
                 }
             }
             bug_nervous(f, best, ins);
@@ -1565,6 +1905,511 @@ static void aerobics_update(const PCAFrame* f, PLAYER_ACTOR* pl) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Shovel: what a press did, the unit it acts on, planting                   */
+/* ------------------------------------------------------------------------- */
+
+/* Results of the player's own shovel press. USER keeps the facing reader's automatic
+ * read (it names the hole once the player is free again) from cutting them off. */
+#define SCOOP_SAY (PCA_F_INTERRUPT | PCA_F_USER)
+
+/* The unit a shovel press acts on, the game's own pick (mPlib_Check_scoop_after,
+ * m_player_lib.c:2945-3080): of the 8 neighbours the one whose centre is closest in
+ * angle to the facing; a diagonal only when not walled on both sides and under 63
+ * units away. A read-only copy of the selection: the game's function itself must not
+ * run on a poll (mFI_GetDigStatus keeps the last dig spot for the golden shovel's
+ * bells). Outdoors only. */
+static int scoop_unit_of(const ACTOR* pa, int* out_ux, int* out_uz) {
+    static const int add[8][2] = {
+        { -1, -1 }, { 0, -1 }, { 1, -1 }, { -1, 0 }, { 1, 0 }, { -1, 1 }, { 0, 1 }, { 1, 1 },
+    };
+    static const int sides[8][2] = { { 1, 3 }, { 0, 0 }, { 1, 4 }, { 0, 0 }, { 0, 0 }, { 3, 6 }, { 0, 0 }, { 4, 6 } };
+    static const int ortho[4] = { 1, 3, 4, 6 };
+    xyz_t ppos = pa->world.position;
+    xyz_t center, upos[8];
+    int exist[8], diff[8];
+    int pux, puz, idx = 0, min_a = 0x10000;
+    int yaw = pa->shape_info.rotation.y;
+
+    if (Common_Get(field_type) != mFI_FIELDTYPE2_FG || !mFI_Wpos2UtNum(&pux, &puz, ppos)) {
+        return 0;
+    }
+    mFI_UtNum2CenterWpos(&center, pux, puz);
+    for (int i = 0; i < 8; i++) {
+        int nx = pux + add[i][0];
+        int nz = puz + add[i][1];
+
+        exist[i] = mFI_UtNum2CenterWpos(&upos[i], nx, nz);
+        upos[i].y = ppos.y;
+        if (!exist[i]) {
+            /* sic: the game's own fallback for units off the field */
+            upos[i].x = center.x + nx * UNIT_F;
+            upos[i].z = center.z + nz * UNIT_F;
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        int d = abs((int)atans_table(upos[i].z - ppos.z, upos[i].x - ppos.x) - yaw);
+
+        if (d > 0x8000) {
+            d = 0x10000 - d;
+        }
+        diff[i] = d;
+        if (min_a > d) {
+            min_a = d;
+            idx = i;
+        }
+    }
+    if (idx == 0 || idx == 2 || idx == 5 || idx == 7) {
+        f32 base_y = mCoBG_GetBgY_OnlyCenter_FromWpos2(upos[idx], 0.0f);
+        float dx = upos[idx].x - ppos.x;
+        float dz = upos[idx].z - ppos.z;
+        int walled = 1;
+
+        for (int k = 0; k < 2; k++) {
+            int s = sides[idx][k];
+            f32 g0, g1;
+
+            if (!exist[s]) {
+                walled = 0;
+                continue;
+            }
+            g0 = mCoBG_GetBgY_OnlyCenter_FromWpos2(upos[s], 0.0f);
+            g1 = mCoBG_Wpos2BgUtCenterHeight_AddColumn(upos[s]);
+            if (!(g0 != g1 && base_y < g1)) {
+                walled = 0;
+            }
+        }
+        if (walled || dx * dx + dz * dz >= 63.245553f * 63.245553f) {
+            min_a = 0x10000;
+            for (int k = 0; k < 4; k++) {
+                if (min_a > diff[ortho[k]]) {
+                    min_a = diff[ortho[k]];
+                    idx = ortho[k];
+                }
+            }
+        }
+    }
+    *out_ux = pux + add[idx][0];
+    *out_uz = puz + add[idx][1];
+    return 1;
+}
+
+static int shovel_equipped(void) {
+    int e = equipped_item();
+    return e == ITM_SHOVEL || e == ITM_GOLDEN_SHOVEL;
+}
+
+int pca_mech_scoop_unit(int* ux, int* uz) {
+    if (ux == NULL || uz == NULL || g_pca.game_class != PCA_GAME_PLAY || g_pca.player == NULL || !shovel_equipped()) {
+        return 0;
+    }
+    return scoop_unit_of((const ACTOR*)g_pca.player, ux, uz);
+}
+
+static void decapitalize(char* s) {
+    if (s && s[0] >= 'A' && s[0] <= 'Z' && !(s[1] >= 'A' && s[1] <= 'Z')) {
+        s[0] = (char)(s[0] - 'A' + 'a');
+    }
+}
+
+static void unit_of_pos(const xyz_t* p, int* ux, int* uz) {
+    *ux = (int)(p->x / UNIT_F);
+    *uz = (int)(p->z / UNIT_F);
+}
+
+/* "1 north, 1 east" for a unit the shovel acted on that is not the one straight ahead
+ * (the one F names), "" for that one. */
+static void scoop_where(const PCAFrame* f, int ux, int uz, char* out, int size) {
+    static const int dx4[4] = { 0, 1, 0, -1 }; /* PCA_DIR_S, E, N, W */
+    static const int dz4[4] = { 1, 0, -1, 0 };
+
+    out[0] = '\0';
+    if (ux == f->ux + dx4[f->dir4 & 3] && uz == f->uz + dz4[f->dir4 & 3]) {
+        return;
+    }
+    pca_describe_offset(ux - f->ux, uz - f->uz, out, size);
+}
+
+/* First frame of a shovel action: what the press did (mPlib_Check_scoop_after picked it). */
+static void scoop_begin(const PCAFrame* f, PLAYER_ACTOR* pl, int idx) {
+    char nm[96], where[64];
+    int ux, uz;
+
+    nm[0] = '\0';
+    switch (idx) {
+        case mPlayer_INDEX_DIG_SCOOP: {
+            /* flowers, weeds, saplings and stumps are thrown away, never pocketed
+             * (Put_Hole_Dig_scoop -> fly_entry_proc) */
+            u16 item = pl->main_data.dig_scoop.item;
+
+            unit_of_pos(&pl->main_data.dig_scoop.target_pos, &ux, &uz);
+            scoop_where(f, ux, uz, where, sizeof(where));
+            if (item != EMPTY_NO && item != SHINE_SPOT) {
+                pca_world_describe_unit(ux, uz, nm, sizeof(nm));
+                decapitalize(nm);
+                pca_sayf(SCOOP_SAY, "Removed %s%s%s, leaving a hole", nm[0] ? nm : "a plant", where[0] ? " " : "",
+                         where);
+            } else if (where[0]) {
+                /* the facing reader names the hole straight ahead itself */
+                pca_sayf(SCOOP_SAY, "Dug a hole %s", where);
+            } else if (!g_pc_settings.access_facing_read) {
+                pca_say("Dug a hole", SCOOP_SAY);
+            }
+            pca_log("MECH dig at %d,%d item 0x%04X", ux, uz, item);
+            break;
+        }
+        case mPlayer_INDEX_FILL_SCOOP:
+            unit_of_pos(&pl->main_data.fill_scoop.target_pos, &ux, &uz);
+            scoop_where(f, ux, uz, where, sizeof(where));
+            pca_sayf(SCOOP_SAY, "Filled the hole%s%s", where[0] ? " " : "", where);
+            break;
+        case mPlayer_INDEX_REFLECT_SCOOP: {
+            ACTOR* hit = pl->main_data.reflect_scoop.reflect_actor_p;
+            const xyz_t* p = &pl->main_data.reflect_scoop.target_pos;
+
+            unit_of_pos(p, &ux, &uz);
+            scoop_where(f, ux, uz, where, sizeof(where));
+            pc_access_cue(PC_ACCESS_CUE_FAIL, 0.0f);
+            if (hit != NULL && hit->id == mAc_PROFILE_SNOWMAN) {
+                pca_say("Hit the snowball", SCOOP_SAY);
+            } else if (hit != NULL && hit->id == mAc_PROFILE_BALL) {
+                pca_say("Hit the ball", SCOOP_SAY);
+            } else {
+                /* trees, rocks and buildings by name; stone, wood or bridges by terrain;
+                 * ground well above the player is a cliff (the column test) */
+                pca_world_describe_unit(ux, uz, nm, sizeof(nm));
+                if (!nm[0]) {
+                    if (p->y - f->py > 20.0f) {
+                        snprintf(nm, sizeof(nm), "cliff");
+                    } else {
+                        pca_world_terrain_name(ux, uz, nm, sizeof(nm));
+                    }
+                }
+                decapitalize(nm);
+                if (where[0]) {
+                    pca_sayf(SCOOP_SAY, "Can't dig %s, %s", where, nm[0] ? nm : "blocked");
+                } else {
+                    pca_sayf(SCOOP_SAY, "Can't dig there, %s", nm[0] ? nm : "blocked");
+                }
+            }
+            /* the bounce pushes the player back, sometimes onto the next unit */
+            S.knock_ux = f->ux;
+            S.knock_uz = f->uz;
+            S.knock_frames = 1;
+            pca_log("MECH shovel bounced at %d,%d '%s'", ux, uz, nm);
+            break;
+        }
+        case mPlayer_INDEX_AIR_SCOOP:
+            /* water, a drop, a villager in the way or the edge of the map */
+            if (scoop_unit_of((ACTOR*)pl, &ux, &uz) &&
+                pca_world_describe_unit(ux, uz, nm, sizeof(nm)) == PCA_CAT_WATER && nm[0]) {
+                decapitalize(nm);
+                pca_sayf(SCOOP_SAY, "Can't dig in the %s", nm);
+            } else {
+                pca_say("Nothing to dig there", SCOOP_SAY);
+            }
+            break;
+        case mPlayer_INDEX_GET_SCOOP:
+            /* the find dialogue names it; the show pose then turns the player south */
+            unit_of_pos(&pl->main_data.get_scoop.target_pos, &S.hole_ux, &S.hole_uz);
+            S.hole_pending = 1;
+            break;
+        case mPlayer_INDEX_PUTIN_SCOOP:
+            unit_of_pos(&pl->main_data.putin_scoop.target_pos, &S.putin_ux, &S.putin_uz);
+            S.putin_item = pl->main_data.putin_scoop.item;
+            S.putin_pending = 1;
+            S.plant_watch_until = 0; /* reported here, not by the planting watch */
+            break;
+        default:
+            break;
+    }
+}
+
+/* Items a hole turns into a plant (bIT_common_bury_after, bg_item_common.c_inc:588-650):
+ * fruit grows a fruit tree, bags and saplings are planted. */
+static int bury_plants(u16 item) {
+    return item == ITM_FOOD_APPLE || item == ITM_FOOD_CHERRY || item == ITM_FOOD_PEAR || item == ITM_FOOD_PEACH ||
+           item == ITM_FOOD_ORANGE || item == ITM_FOOD_COCONUT || item == ITM_SAPLING || item == ITM_CEDAR_SAPLING ||
+           (item >= ITM_WHITE_PANSY_BAG && item <= ITM_YELLOW_TULIP_BAG);
+}
+
+/* Bury / Plant into a hole finished: the hole now holds a plant or a buried item. */
+static void putin_end(const PCAFrame* f) {
+    char nm[96], where[64];
+    int cat;
+
+    if (!S.putin_pending) {
+        return;
+    }
+    S.putin_pending = 0;
+    scoop_where(f, S.putin_ux, S.putin_uz, where, sizeof(where));
+    cat = pca_world_describe_unit(S.putin_ux, S.putin_uz, nm, sizeof(nm));
+    if ((cat == PCA_CAT_FLOWER || cat == PCA_CAT_TREE) && nm[0]) {
+        decapitalize(nm);
+        pca_sayf(SCOOP_SAY, "Planted %s%s%s", nm, where[0] ? " " : "", where);
+    } else {
+        pca_text_item_name_article(nm, sizeof(nm), S.putin_item);
+        pca_sayf(SCOOP_SAY, "%s %s%s%s", bury_plants(S.putin_item) ? "Planted" : "Buried", nm[0] ? nm : "it",
+                 where[0] ? " " : "", where);
+    }
+}
+
+/* Per frame: knockback onto another unit, and where the hole is after the show pose. */
+static void shovel_update(const PCAFrame* f, PLAYER_ACTOR* pl) {
+    int idx = f->main_index;
+
+    if (S.knock_frames > 0) {
+        if ((idx != mPlayer_INDEX_REFLECT_SCOOP && idx != mPlayer_INDEX_WAIT) || pca_pad_user_stick()) {
+            S.knock_frames = 0;
+        } else if (f->ux != S.knock_ux || f->uz != S.knock_uz) {
+            char off[64];
+
+            pca_describe_offset(f->ux - S.knock_ux, f->uz - S.knock_uz, off, sizeof(off));
+            pca_sayf(PCA_F_USER, "Knocked back %s", off);
+            S.knock_frames = 0;
+        } else if (idx != mPlayer_INDEX_REFLECT_SCOOP && ++S.knock_frames > 15) {
+            S.knock_frames = 0;
+        }
+    }
+
+    /* Get_scoop turns the player to face south (m_player_main_get_scoop.c_inc:81-85), so
+     * F names another unit and the next press digs a new hole instead of filling */
+    if (S.hole_pending && f->player_free) {
+        S.hole_pending = 0;
+        if (idx == mPlayer_INDEX_WAIT) {
+            static const int dx4[4] = { 0, 1, 0, -1 };
+            static const int dz4[4] = { 1, 0, -1, 0 };
+            int sx = f->ux + dx4[f->dir4 & 3];
+            int sz = f->uz + dz4[f->dir4 & 3];
+
+            if (shovel_equipped()) {
+                scoop_unit_of((ACTOR*)pl, &sx, &sz);
+            }
+            if (sx != S.hole_ux || sz != S.hole_uz) {
+                char off[64];
+
+                pca_describe_offset(S.hole_ux - f->ux, S.hole_uz - f->uz, off, sizeof(off));
+                pca_sayf(SCOOP_SAY, "Now facing %s; the hole is %s", compass8(f->yaw), off[0] ? off : "here");
+            }
+        }
+    }
+}
+
+static int planted_fg(u16 it) {
+    return (it >= FLOWER_PANSIES0 && it <= FLOWER_TULIP2) || it == TREE_SAPLING || it == CEDAR_TREE_SAPLING;
+}
+
+/* Plant or drop from the pockets (mTG_plant_proc / mTG_exchange_proc / Drop, through
+ * mTG_search_put_pos2): the game puts it at the player's feet, or the first free unit
+ * round them (diagonals too, never stone). Snapshot the 3x3 while the menu is open;
+ * after it closes, say where a flower, sapling or dropped item appeared. A drop marks
+ * the unit RSV_NO at once and writes the item when it lands (bIT_actor_player_drop_entry). */
+static void plant_watch_update(const PCAFrame* f) {
+    if (f->indoors) {
+        S.plant_snap_valid = 0;
+        S.plant_watch_until = 0;
+        return;
+    }
+    if (f->menu_open) {
+        /* as the menu opened: the plant may land while it is still closing */
+        if (!S.plant_snap_valid) {
+            for (int i = 0; i < 9; i++) {
+                mActor_name_t* fg = mFI_UtNum2UtFG(f->ux + i % 3 - 1, f->uz + i / 3 - 1);
+                S.plant_snap[i] = fg != NULL ? *fg : RSV_NO;
+            }
+            S.plant_cx = f->ux;
+            S.plant_cz = f->uz;
+            S.plant_snap_valid = 1;
+        }
+        S.plant_watch_until = 0;
+        return;
+    }
+    if (S.plant_snap_valid) {
+        S.plant_snap_valid = 0;
+        S.plant_watch_until = f->ticks + 2000;
+        if (S.plant_watch_until == 0) {
+            S.plant_watch_until = 1;
+        }
+    }
+    if (S.plant_watch_until == 0) {
+        return;
+    }
+    if ((Sint32)(f->ticks - S.plant_watch_until) >= 0) {
+        S.plant_watch_until = 0;
+        return;
+    }
+    for (int i = 0; i < 9; i++) {
+        int ux = S.plant_cx + i % 3 - 1;
+        int uz = S.plant_cz + i / 3 - 1;
+        mActor_name_t* fg = mFI_UtNum2UtFG(ux, uz);
+        char nm[96], off[64];
+        int plant, cat;
+
+        if (fg == NULL || *fg == S.plant_snap[i]) {
+            continue;
+        }
+        plant = planted_fg(*fg);
+        if (!plant && (S.plant_snap[i] != EMPTY_NO || *fg == EMPTY_NO || *fg == RSV_NO ||
+                       (*fg >= HOLE_START && *fg <= HOLE_END) || *fg == HOLE_SHINE)) {
+            continue;
+        }
+        cat = pca_world_describe_unit(ux, uz, nm, sizeof(nm));
+        if (cat == PCA_CAT_NONE || !nm[0]) {
+            pca_text_item_name(nm, sizeof(nm), *fg);
+        }
+        if (ux == f->ux && uz == f->uz) {
+            snprintf(off, sizeof(off), "at your feet");
+        } else {
+            pca_describe_offset(ux - f->ux, uz - f->uz, off, sizeof(off));
+        }
+        /* after "Plant. Closed" / "Dropped axe. Closed" */
+        if (plant) {
+            decapitalize(nm);
+            pca_sayf(PCA_F_USER, "Planted %s, %s", nm[0] ? nm : "it", off);
+        } else if (cat == PCA_CAT_SIGN) {
+            decapitalize(nm);
+            pca_sayf(PCA_F_USER, "Put up %s, %s", nm[0] ? nm : "the sign", off);
+        } else {
+            capitalize(nm);
+            pca_sayf(PCA_F_USER, "%s landed %s", nm[0] ? nm : "It", off);
+        }
+        pca_log("MECH %s 0x%04X at %d,%d", plant ? "planted" : "dropped", *fg, ux, uz);
+        S.plant_watch_until = 0;
+        break;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Equipment outside menus (PC D-pad tool keys)                              */
+/* ------------------------------------------------------------------------- */
+
+static int is_axe(int e) {
+    return e == ITM_AXE || (e >= ITM_AXE_USE_1 && e <= ITM_AXE_USE_7);
+}
+
+/* The D-pad tool keys (src/game/m_player.c TrySwitchToolSlot / TryPutawayTool, outdoors
+ * while standing or walking) write the equipment directly, and a full pocket only
+ * buzzes. Menus announce their own changes, so these sync silently while one is open. */
+static void equip_update(const PCAFrame* f, GAME_PLAY* play) {
+    Private_c* priv = Common_Get(now_private);
+    int e;
+    char name[64];
+
+    if (priv == NULL) {
+        S.equip_valid = 0;
+        return;
+    }
+    e = priv->equipment;
+    if (!S.equip_valid) {
+        S.equip_valid = 1;
+        S.prev_equip = (u16)e;
+        S.dpad_kind = 0;
+        return;
+    }
+    if (f->menu_open || f->msg_open || f->choice_open || f->fading) {
+        S.prev_equip = (u16)e;
+        S.dpad_kind = 0;
+        S.equip_quiet_until = f->ticks + 300; /* a change made as the menu closes is the menu's */
+        return;
+    }
+    if (e != S.prev_equip) {
+        int old = S.prev_equip;
+
+        S.prev_equip = (u16)e;
+        S.dpad_kind = 0;
+        if ((Sint32)(f->ticks - S.equip_quiet_until) < 0) {
+            return;
+        }
+        /* axe wear steps, and the break ("Your axe broke") */
+        if (is_axe(old) &&
+            (is_axe(e) || (e == EMPTY_NO && (f->main_index == mPlayer_INDEX_SWING_AXE ||
+                                             f->main_index == mPlayer_INDEX_BROKEN_AXE ||
+                                             S.prev_idx == mPlayer_INDEX_SWING_AXE ||
+                                             S.prev_idx == mPlayer_INDEX_BROKEN_AXE)))) {
+            return;
+        }
+        if (e != EMPTY_NO) {
+            pca_text_item_name(name, sizeof(name), (u16)e);
+            pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "Equipped %s", name[0] ? name : "a tool");
+        } else {
+            pca_text_item_name(name, sizeof(name), (u16)old);
+            if (ITEM_IS_BALLOON(old)) {
+                pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "Let go of the %s", name[0] ? name : "balloon");
+            } else {
+                pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "Put away %s", name[0] ? name : "the tool");
+            }
+        }
+        pca_log("MECH equipment 0x%04X -> 0x%04X", old, e);
+        return;
+    }
+
+    /* a D-pad press the game turned down changes nothing (same gate as
+     * Player_actor_check_and_switch_tool) */
+    if (!f->indoors && f->game != NULL && !play->submenu.start_refuse &&
+        play->submenu.current_menu_type == mSM_OVL_NONE && play->submenu.menu_type == mSM_OVL_NONE &&
+        S.prev_idx >= mPlayer_INDEX_WAIT && S.prev_idx <= mPlayer_INDEX_DASH) {
+        u16 trig = f->game->pads[0].on.button;
+
+        if (trig & BUTTON_DDOWN) {
+            S.dpad_kind = 1;
+            S.dpad_frames = 0;
+        } else if (trig & (BUTTON_DLEFT | BUTTON_DRIGHT)) {
+            S.dpad_kind = 2;
+            S.dpad_frames = 0;
+        }
+    }
+    if (S.dpad_kind == 0) {
+        return;
+    }
+    if (f->main_index == mPlayer_INDEX_TAKEOUT_ITEM || f->main_index == mPlayer_INDEX_PUTIN_ITEM) {
+        S.dpad_kind = 0; /* it worked (the same tool again: nothing to say) */
+    } else if (++S.dpad_frames >= 3) {
+        int kind = S.dpad_kind;
+
+        S.dpad_kind = 0;
+        if (kind == 1 && e != EMPTY_NO && mPr_GetPossessionItemIdx(priv, EMPTY_NO) == -1) {
+            pca_text_item_name(name, sizeof(name), (u16)e);
+            pc_access_cue(PC_ACCESS_CUE_FAIL, 0.0f);
+            pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "Pockets full, can't put away the %s", name[0] ? name : "tool");
+        } else if (kind == 2) {
+            pca_say(e != EMPTY_NO ? "No other tools in your pockets" : "No tools in your pockets",
+                    PCA_F_INTERRUPT | PCA_F_USER);
+        }
+        pca_log("MECH D-pad tool key refused (kind %d)", kind);
+    }
+}
+
+/* "Let it go" with full pockets (NOTICE_ROD / NOTICE_NET choice -> RELEASE_CREATURE):
+ * no text follows in the game. From the pockets screen the menu says it instead. */
+static void release_said(GAME_PLAY* play, PLAYER_ACTOR* pl) {
+    ACTOR* who = pl->main_data.release_creature.release_actor_p;
+    char name[64];
+
+    name[0] = '\0';
+    if (who != NULL && pl->main_data.release_creature.type == mPlayer_CREATURE_GYOEI) {
+        GYOEI_ACTOR* gy = (GYOEI_ACTOR*)find_actor(play, mAc_PROFILE_GYOEI, ACTOR_PART_CONTROL);
+        const aGYO_CTRL_ACTOR* c = fish_from_child(gy, who);
+
+        if (c != NULL && c->gyo_type >= 0 && c->gyo_type < aGYO_TYPE_NUM) {
+            pca_text_item_name(name, sizeof(name), (u16)(ITM_FISH_START + c->gyo_type));
+        }
+    } else if (who != NULL && pl->main_data.release_creature.type == mPlayer_CREATURE_INSECT) {
+        aINS_CTRL_ACTOR* ctrl = (aINS_CTRL_ACTOR*)find_actor(play, mAc_PROFILE_INSECT, ACTOR_PART_CONTROL);
+
+        for (int i = 0; ctrl != NULL && i < aINS_ACTOR_NUM; i++) {
+            if ((ACTOR*)&ctrl->insect_actor[i] == who) {
+                ins_name(&ctrl->insect_actor[i], name, sizeof(name));
+                break;
+            }
+        }
+    }
+    if (name[0]) {
+        pca_sayf(PCA_F_USER, "Released the %s", name);
+    } else {
+        pca_say("Released it", PCA_F_USER);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* Player state edges: pitfall, stings, axe, tree shake, cast failures       */
 /* ------------------------------------------------------------------------- */
 
@@ -1572,7 +2417,11 @@ static int is_pitfall_index(int idx) {
     return idx >= mPlayer_INDEX_READY_PITFALL && idx <= mPlayer_INDEX_CLIMBUP_PITFALL;
 }
 
-static void player_edges(const PCAFrame* f, PLAYER_ACTOR* pl) {
+static int is_net_index(int idx) {
+    return idx >= mPlayer_INDEX_SLIP_NET && idx <= mPlayer_INDEX_PUTAWAY_NET;
+}
+
+static void player_edges(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
     int idx = f->main_index;
     int prev = S.prev_idx;
 
@@ -1600,11 +2449,59 @@ static void player_edges(const PCAFrame* f, PLAYER_ACTOR* pl) {
     if (prev == mPlayer_INDEX_SWING_AXE) {
         chop_end();
     }
+    if (prev == mPlayer_INDEX_PUTIN_SCOOP) {
+        putin_end(f);
+    }
 
     switch (idx) {
         case mPlayer_INDEX_AIR_ROD:
             pc_access_cue(PC_ACCESS_CUE_FAIL, 0.0f);
             pca_say("No water there", PCA_F_AMBIENT | PCA_F_INTERRUPT);
+            break;
+        case mPlayer_INDEX_CAST_ROD:
+            S.cast_yaw = f->yaw;
+            S.cast_yaw_valid = 1;
+            break;
+        case mPlayer_INDEX_COLLECT_ROD:
+            /* empty line reeled in. RELAX_ROD turned the player after the drifting bobber
+             * (Player_actor_SetPlayerAngle_forUki), so the next cast goes elsewhere.
+             * Queued: it follows "Too early. It got away". */
+            if (S.cast_yaw_valid && abs((s16)(f->yaw - S.cast_yaw)) > 0x1000) {
+                pca_sayf(PCA_F_AMBIENT, "Reeled in, now facing %s", compass8(f->yaw));
+            } else {
+                pca_say("Reeled in", PCA_F_AMBIENT);
+            }
+            S.cast_yaw_valid = 0;
+            break;
+        case mPlayer_INDEX_READY_NET:
+            /* holding A with the net: a soft tick (spoken too when verbose) */
+            if (!is_net_index(prev)) {
+                pc_access_audio_tone(520.0f, 40, 0.25f, 0.0f);
+                if (pca_verbosity() >= 2) {
+                    pca_say("Net ready", PCA_F_AMBIENT);
+                }
+            }
+            break;
+        case mPlayer_INDEX_STOP_NET:
+            /* a swing that caught nothing goes to STOP_NET, a catch to PULL_NET
+             * (Player_actor_request_proc_index_fromSwing_net) */
+            if (prev == mPlayer_INDEX_SWING_NET) {
+                pca_say("Missed", PCA_F_AMBIENT | PCA_F_INTERRUPT);
+                S.net_miss_ticks = f->ticks;
+            }
+            break;
+        case mPlayer_INDEX_RELEASE_CREATURE:
+            if (prev == mPlayer_INDEX_NOTICE_ROD || prev == mPlayer_INDEX_NOTICE_NET) {
+                release_said(play, pl);
+            }
+            break;
+        case mPlayer_INDEX_DIG_SCOOP:
+        case mPlayer_INDEX_FILL_SCOOP:
+        case mPlayer_INDEX_REFLECT_SCOOP:
+        case mPlayer_INDEX_AIR_SCOOP:
+        case mPlayer_INDEX_GET_SCOOP:
+        case mPlayer_INDEX_PUTIN_SCOOP:
+            scoop_begin(f, pl, idx);
             break;
         case mPlayer_INDEX_READY_PITFALL:
         case mPlayer_INDEX_FALL_PITFALL:
@@ -1691,6 +2588,8 @@ enum {
 #define MR_TAP_WAIT_MS 200
 /* ms facing furniture before the one-time hint, so it queues after the world module names it */
 #define MR_HINT_MS 350
+/* ms after Space on furniture before saying why nothing started (a hold starts on the next frame) */
+#define MR_PRESS_WAIT_MS 150
 
 /* Results of the player's own A / stick presses on furniture. USER keeps the world
  * module's automatic facing read (it names the furniture again once the player lets
@@ -1700,6 +2599,17 @@ enum {
 static const int s_dx4[4] = { 0, 1, 0, -1 }; /* PCA_DIR_S, E, N, W */
 static const int s_dz4[4] = { 1, 0, -1, 0 };
 static const char* const s_dir_words[4] = { "south", "east", "north", "west" };
+
+/* A piece reserved by Drop / Put in the pockets (MY_ROOM_ACTOR.rsv_ftr), until it is built. */
+typedef struct {
+    int pending;
+    int free_no;           /* furniture actor index it is built as (rsv_ftr.free_no) */
+    int layer;             /* mCoBG_LAYER1: on top of a table */
+    int ftr_idx;           /* furniture type (rsv_ftr.ftr_name) */
+    int ux, uz;            /* player unit and facing when it was reserved */
+    s16 yaw;
+    Uint32 until;          /* give up (the build never happened) */
+} MechPlace;
 
 typedef struct {
     int active;            /* player in HOLD / PUSH / PULL / ROTATE_FURNITURE */
@@ -1711,16 +2621,42 @@ typedef struct {
     int grabbed;           /* "Grabbed" spoken this session */
     int failed;            /* a "can't" was spoken this session */
     int last_move;         /* direction of the previous move this session, -1 none */
+    int a_released;        /* A let go at some point this session: a later press is not a grab */
     s16 switch_timer;      /* my_room->switch_timer on the last frame of the session */
     int prev_push_bubu;
     int prev_pull_bubu;
     int prev_allow_rot;
+    int tap_id1;           /* layer-1 piece touched when A came up (a lamp on a table): it gets the tap */
+    int tap_dir1;
     Uint32 tap_until;      /* ticks when an unanswered tap is reported as used, 0 = none */
     char tap_name[64];
+    int tap_id;
     int tap_contact_dir;
     Uint32 face_since;     /* ticks the player began facing furniture (one-time hint), 0 = not */
     Uint32 fail_next;
+
+    /* Space on furniture outside a session: contact when it was pressed */
+    Uint32 press_ticks;    /* 0 = none */
+    int press_contact;
+    int press_side;        /* aMR_CONTACT_* */
+    int press_axis;        /* touched edge runs 0 east-west, 1 north-south */
+    float press_lat;       /* middle of the edge minus the player, along the edge (+east / +south) */
+    char press_name[64];
+
+    /* Drop / Put */
+    u8 prev_rsv[aMR_RSV_FTR_NUM];
+    MechPlace place[aMR_RSV_FTR_NUM];
 } MechFtr;
+
+/* Wallpaper and carpet of a player house room (MY_INDOOR_ACTOR). */
+typedef struct {
+    const MY_INDOOR_ACTOR* actor; /* the values below belong to it */
+    int wall, floor;
+    int wall_orig, floor_orig;
+    int query;                    /* Alt+F asked: add the room's carpet and wallpaper */
+} MechDecor;
+
+static MechDecor s_decor;
 
 static MechFtr s_ftr;
 /* one-time tips, kept for the whole run (not reset between scenes) */
@@ -1845,6 +2781,28 @@ static int facing_furniture(const PCAFrame* f) {
     return clip->unitNum2ftrItemNoftrId_proc(&it, &id, fux, fuz, mCoBG_LAYER0) && ITEM_IS_FTR(it);
 }
 
+/* Name (and actor index) of the furniture on a unit and layer; 0 if none. */
+static int ftr_unit_name(int ux, int uz, int layer, char* out, int size, int* id) {
+    aMR_Clip_c* clip = aMR_CLIP;
+    mActor_name_t it = RSV_NO;
+    int fid = -1;
+
+    out[0] = '\0';
+    if (clip == NULL || clip->unitNum2ftrItemNoftrId_proc == NULL || ux < 0 || uz < 0 || ux >= UT_X_NUM ||
+        uz >= UT_Z_NUM || mFI_BkNum2UtFGTop_layer(0, 0, layer) == NULL ||
+        !clip->unitNum2ftrItemNoftrId_proc(&it, &fid, ux, uz, layer) || !ITEM_IS_FTR(it)) {
+        return 0;
+    }
+    pca_text_item_name(out, size, it);
+    if (out[0] == '\0') {
+        snprintf(out, size, "furniture");
+    }
+    if (id != NULL) {
+        *id = fid;
+    }
+    return 1;
+}
+
 /* "W A S D" with the current bindings (up, left, down, right). */
 static void move_keys(char* out, int size) {
     const PCKeybindings* kb = &g_pc_keybindings;
@@ -1924,8 +2882,11 @@ static void ftr_begin(const PCAFrame* f, PLAYER_ACTOR* pl, MY_ROOM_ACTOR* mr) {
     F->grabbed = 0;
     F->failed = 0;
     F->last_move = -1;
+    F->a_released = 0;
     F->switch_timer = mr->switch_timer;
+    F->tap_id1 = -1;
     F->tap_until = 0;
+    F->press_ticks = 0;
     ftr_name(id, F->name, sizeof(F->name), NULL);
     pca_log("MECH furniture hold id=%d '%s' facing %s side=%d movable=%d", id, F->name, s_dir_words[F->dir & 3],
             F->contact_dir, F->movable);
@@ -1950,11 +2911,40 @@ static void ftr_grab_text(char* out, int size, int full) {
 
 /* What an unanswered tap did. Toggles (lamps, TVs, radios) give no other feedback;
  * storage and music players only answer from the front (ac_my_room_move.c_inc:1085-1150).
- * The furniture's kind is private to the room actor, so a side tap is reported as
- * "tapped": a lamp still switches, a wardrobe does nothing. */
+ * With the room's TARGET_PC accessor (aMR_PC_FTR_INFO) a toggle says on or off and a
+ * side tap on storage says so; without it the kind is private to the room actor, so a
+ * side tap is reported as "tapped": a lamp still switches, a wardrobe does nothing. */
 static void ftr_tap_report(void) {
     MechFtr* F = &s_ftr;
 
+#ifdef aMR_PC_FTR_INFO
+    {
+        u16 inter = 0;
+        int on = 0;
+
+        if (F->tap_id >= 0 && aMR_PcFtrInfo(F->tap_id, &inter, &on)) {
+            if (aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_TOGGLE) ||
+                aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_START_DISABLED)) {
+                char nm[64];
+
+                snprintf(nm, sizeof(nm), "%s", F->tap_name);
+                capitalize(nm);
+                pca_sayf(MR_SAY, "%s %s", nm, on ? "on" : "off");
+                pca_log("MECH furniture switched '%s' %d", F->tap_name, on);
+                return;
+            }
+            if (F->tap_contact_dir != aMR_CONTACT_DIR_FRONT &&
+                (aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_DRAWERS) ||
+                 aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_WARDROBE) ||
+                 aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_CLOSET) ||
+                 aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_MUSIC_DISK))) {
+                pca_sayf(MR_SAY, "Tapped %s from the %s; it only opens from the front", F->tap_name,
+                         F->tap_contact_dir == aMR_CONTACT_DIR_BACK ? "back" : "side");
+                return;
+            }
+        }
+    }
+#endif
     if (F->tap_contact_dir == aMR_CONTACT_DIR_FRONT) {
         pca_sayf(MR_SAY, "Used %s", F->tap_name);
     } else {
@@ -1971,18 +2961,191 @@ static void ftr_tap_report(void) {
     pca_log("MECH furniture used '%s' (side %d)", F->tap_name, F->tap_contact_dir);
 }
 
+/* Does the layer-1 piece take a tap from this side? Storage and music players tapped from
+ * the side pass it to the piece below (the release branch loops on to contact0). */
+static int ftr_layer1_takes_tap(int id, int dir) {
+#ifdef aMR_PC_FTR_INFO
+    u16 inter = 0;
+    int on = 0;
+
+    if (dir != aMR_CONTACT_DIR_FRONT && aMR_PcFtrInfo(id, &inter, &on) &&
+        (aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_DRAWERS) ||
+         aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_WARDROBE) ||
+         aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_CLOSET) ||
+         aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_MUSIC_DISK))) {
+        return 0;
+    }
+#endif
+    (void)id;
+    (void)dir;
+    return 1;
+}
+
+/* Space on furniture that started nothing. A hold needs the player touching the middle
+ * of a side (aMR_ManageMoveBottun: contact0 set, contact_side CENTER; aMR_ContactCheck:
+ * real collision, under 20.5 units from the edge, facing it within 60 degrees). */
+static void ftr_press_report(void) {
+    MechFtr* F = &s_ftr;
+
+    if (!F->press_contact) {
+        pca_sayf(MR_SAY, "Not touching %s. Walk into it, then press %s", F->press_name, a_key());
+    } else if (F->press_side != aMR_CONTACT_CENTER) {
+        float d = fabsf(F->press_lat) / UNIT_F;
+        const char* dir = F->press_axis ? (F->press_lat > 0 ? "south" : "north") : (F->press_lat > 0 ? "east" : "west");
+        char amt[24];
+
+        if (d < 0.3f) {
+            snprintf(amt, sizeof(amt), "a little");
+        } else if (d < 0.75f) {
+            snprintf(amt, sizeof(amt), "half a tile");
+        } else {
+            char t[16];
+            fmt_tiles(t, sizeof(t), d);
+            snprintf(amt, sizeof(amt), "%s %s", t, d < 1.25f ? "tile" : "tiles");
+        }
+        pca_sayf(MR_SAY, "Off to one side of %s. Step %s %s, to the middle", F->press_name, amt, dir);
+    } else {
+        return;
+    }
+    pca_log("MECH furniture press without hold '%s': contact %d side %d lat %.1f", F->press_name, F->press_contact,
+            F->press_side, F->press_lat);
+}
+
+/* B on furniture. The item is already in the pockets when the state starts
+ * (Player_actor_setup_main_Pickup_furniture / _Pickup_jump); in a room PICKUP_JUMP takes
+ * what lies on top of a table (aMR_SearchPickupFurniture: layer 1). */
+static void ftr_pickup_report(PLAYER_ACTOR* pl, int jump) {
+    Private_c* priv = Common_Get(now_private);
+    u16 item = jump ? pl->main_data.pickup_jump.item : pl->main_data.pickup_furniture.item;
+    char nm[64], base[64], buf[200];
+
+    pca_text_item_name(nm, sizeof(nm), item);
+    if (nm[0] == '\0') {
+        snprintf(nm, sizeof(nm), "it");
+    }
+    base[0] = '\0';
+    if (jump) {
+        const xyz_t* p = &pl->main_data.pickup_jump.item_pos;
+        ftr_unit_name((int)(p->x / UNIT_F), (int)(p->z / UNIT_F), mCoBG_LAYER0, base, sizeof(base), NULL);
+    }
+    if (base[0]) {
+        snprintf(buf, sizeof(buf), "Took %s off the %s", nm, base);
+    } else {
+        snprintf(buf, sizeof(buf), "Picked up %s", nm);
+    }
+    if (priv != NULL && mPr_GetPossessionItemIdx(priv, EMPTY_NO) == -1) {
+        int n = (int)strlen(buf);
+        snprintf(buf + n, sizeof(buf) - n, ". Pockets now full");
+    }
+    pca_say(buf, MR_SAY);
+    pca_log("MECH furniture picked up 0x%04X", item);
+}
+
+/* Where a dropped or put piece landed, once it is built: "Placed blue bed 1 south, extending
+ * east, front faces south". aMR_JudgeBreedNewFurniture tries the unit ahead first, then four
+ * more and other turns, and puts small things on a table ahead (layer 1). Returns 0 while
+ * the piece is not in the place table yet. */
+static int ftr_place_report(const MechPlace* P) {
+    /* aMR_GetPlayerLookAtUnit (ac_my_room_move.c_inc:244): the first unit tried, by 16ths of a turn */
+    static const s8 look[16][2] = {
+        { 0, 1 },  { 1, 1 },   { 1, 1 },   { 1, 0 },  { 1, 0 },  { 1, -1 }, { 1, -1 }, { 0, -1 },
+        { 0, -1 }, { -1, -1 }, { -1, -1 }, { -1, 0 }, { -1, 0 }, { -1, 1 }, { -1, 1 }, { 0, 1 },
+    };
+    aMR_Clip_c* clip = aMR_CLIP;
+    int li = ((u16)P->yaw >> 12) & 15;
+    int ax = P->ux + look[li][0];
+    int az = P->uz + look[li][1];
+    int n = 0, ahead = 0, bx = 0, bz = 0, bd = 1 << 30;
+    int ex = 0, ez = 0; /* the footprint reaches east (+1) / west (-1), south (+1) / north (-1) of the nearest unit */
+    int rot = -1;
+    u16 item = EMPTY_NO;
+    char name[64], where[48], ext[40], face[32], base[64], buf[256];
+
+    if (clip == NULL || clip->unitNum2ftrItemNoftrId_proc == NULL || P->free_no < 0 ||
+        mFI_BkNum2UtFGTop_layer(0, 0, P->layer) == NULL) {
+        return 0;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int uz = 0; uz < UT_Z_NUM; uz++) {
+            for (int ux = 0; ux < UT_X_NUM; ux++) {
+                mActor_name_t it = RSV_NO;
+                int fid = -1;
+
+                if (!clip->unitNum2ftrItemNoftrId_proc(&it, &fid, ux, uz, P->layer) || fid != P->free_no) {
+                    continue;
+                }
+                if (pass == 0) {
+                    int d = (ux - P->ux) * (ux - P->ux) + (uz - P->uz) * (uz - P->uz);
+
+                    n++;
+                    if (ux == ax && uz == az) {
+                        ahead = 1;
+                    }
+                    if (d < bd) {
+                        bd = d;
+                        bx = ux;
+                        bz = uz;
+                    }
+                } else {
+                    if (ux != bx) {
+                        ex = ux > bx ? 1 : -1;
+                    }
+                    if (uz != bz) {
+                        ez = uz > bz ? 1 : -1;
+                    }
+                }
+            }
+        }
+        if (n == 0) {
+            return 0;
+        }
+    }
+
+    ftr_type_name(P->ftr_idx, name, sizeof(name));
+    if (bx == P->ux && bz == P->uz) {
+        snprintf(where, sizeof(where), "under you");
+    } else {
+        pca_describe_offset(bx - P->ux, bz - P->uz, where, sizeof(where));
+    }
+    ext[0] = '\0';
+    if (ex != 0 && ez != 0) {
+        snprintf(ext, sizeof(ext), ", extending %s and %s", ez > 0 ? "south" : "north", ex > 0 ? "east" : "west");
+    } else if (ex != 0 || ez != 0) {
+        snprintf(ext, sizeof(ext), ", extending %s", ex > 0 ? "east" : ex < 0 ? "west" : ez > 0 ? "south" : "north");
+    }
+    face[0] = '\0';
+    if (ftr_lookup(P->free_no, &item, &rot) && rot >= 0) {
+        snprintf(face, sizeof(face), ", front faces %s", s_dir_words[rot & 3]);
+    }
+    if (P->layer == mCoBG_LAYER1 && ftr_unit_name(bx, bz, mCoBG_LAYER0, base, sizeof(base), NULL)) {
+        snprintf(buf, sizeof(buf), "%s %s on the %s %s%s", ahead ? "Put" : "Ahead was full. Put", name, base, where,
+                 face);
+    } else {
+        snprintf(buf, sizeof(buf), "%s %s %s%s%s", ahead ? "Placed" : "Ahead was blocked. Placed", name, where, ext,
+                 face);
+    }
+    /* queued behind the menu's "Drop. Closed" */
+    pca_say(buf, PCA_F_USER);
+    pca_log("MECH furniture placed id=%d at %d,%d layer %d (%d units, ahead %d)", P->free_no, bx, bz, P->layer, n,
+            ahead);
+    return 1;
+}
+
 static void ftr_update(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
     MechFtr* F = &s_ftr;
     MY_ROOM_ACTOR* mr = f->indoors ? my_room_get(play) : NULL;
     int idx = f->main_index;
     int prev = S.prev_idx;
     int in_session = ftr_session_index(idx);
-    char buf[256];
+    char buf[512]; /* names are short; the size keeps -Wformat-truncation quiet */
 
     if (mr == NULL) {
         F->active = 0;
         F->tap_until = 0;
         F->face_since = 0;
+        F->press_ticks = 0;
+        memset(F->prev_rsv, 0, sizeof(F->prev_rsv));
+        memset(F->place, 0, sizeof(F->place));
         return;
     }
 
@@ -1991,18 +3154,33 @@ static void ftr_update(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
         ftr_begin(f, pl, mr);
     } else if (!in_session && F->active) {
         F->active = 0;
+        if (F->grabbed) {
+            /* the push and pull keys no longer apply */
+            pca_set_context_text("");
+            if (idx != mPlayer_INDEX_OPEN_FURNITURE && pca_verbosity() >= 1) {
+                pca_say("Let go", PCA_F_USER);
+            }
+        }
         if (idx == mPlayer_INDEX_OPEN_FURNITURE) {
             /* storage tapped from the front: HOLD -> OPEN_FURNITURE (judge result 6/7/8) */
             pca_sayf(MR_SAY, "Opened %s", F->name);
             pca_log("MECH furniture opened '%s'", F->name);
         } else if (!F->grabbed && !F->failed && F->switch_timer < MR_GRAB_FRAMES) {
-            /* a tap: the game used it on release (aMR_ManageMoveBottun release branch) */
+            /* a tap: the game used it on release (aMR_ManageMoveBottun release branch),
+             * on a piece on top of the table first */
             F->tap_until = f->ticks + MR_TAP_WAIT_MS;
             if (F->tap_until == 0) {
                 F->tap_until = 1;
             }
-            F->tap_contact_dir = F->contact_dir;
-            snprintf(F->tap_name, sizeof(F->tap_name), "%s", F->name);
+            if (F->tap_id1 >= 0 && ftr_layer1_takes_tap(F->tap_id1, F->tap_dir1)) {
+                ftr_name(F->tap_id1, F->tap_name, sizeof(F->tap_name), NULL);
+                F->tap_id = F->tap_id1;
+                F->tap_contact_dir = F->tap_dir1;
+            } else {
+                snprintf(F->tap_name, sizeof(F->tap_name), "%.*s", (int)sizeof(F->tap_name) - 1, F->name);
+                F->tap_id = F->id;
+                F->tap_contact_dir = F->contact_dir;
+            }
         }
     } else if (idx == mPlayer_INDEX_OPEN_FURNITURE && prev != idx && prev != mPlayer_INDEX_WAIT_OPEN_FURNITURE) {
         char nm[64];
@@ -2027,14 +3205,96 @@ static void ftr_update(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
         }
     }
 
+    /* Space facing furniture: if the room started no hold (state still 0 after its own
+     * trigger check this frame), remember the contact and say why once the hold would
+     * have begun */
+    if (!in_session && !F->active && f->player_free && f->game != NULL &&
+        (f->game->pads[0].on.button & BUTTON_A) && !mr->room_info.shop_flag && !museum_scene(f->scene) &&
+        !mr->demo_flag && mr->msg_type == MR_MSG_NONE && !mr->emu_info.request_flag && !mr->room_msg_flag &&
+        !mr->force_open_demo_flag && mr->state == 0 &&
+        ftr_unit_name(f->ux + s_dx4[f->dir4 & 3], f->uz + s_dz4[f->dir4 & 3], mCoBG_LAYER0, F->press_name,
+                      sizeof(F->press_name), NULL)) {
+        const aMR_contact_info_c* c = &mr->contact0;
+
+        F->press_ticks = f->ticks ? f->ticks : 1;
+        F->press_contact = c->contact_flag != 0;
+        F->press_side = c->contact_side;
+        F->press_axis = fabsf(c->contact_edge_end[0] - c->contact_edge_start[0]) <
+                        fabsf(c->contact_edge_end[1] - c->contact_edge_start[1]);
+        F->press_lat = F->press_axis ? (c->contact_edge_start[1] + c->contact_edge_end[1]) * 0.5f - f->pz
+                                     : (c->contact_edge_start[0] + c->contact_edge_end[0]) * 0.5f - f->px;
+    }
+    if (F->press_ticks != 0) {
+        if (in_session || F->active || f->menu_open || f->msg_open || f->choice_open || mr->demo_flag ||
+            mr->msg_type != MR_MSG_NONE || mr->requested_msg_type != MR_MSG_NONE) {
+            F->press_ticks = 0;
+        } else if ((Sint32)(f->ticks - F->press_ticks) >= MR_PRESS_WAIT_MS) {
+            F->press_ticks = 0;
+            ftr_press_report();
+        }
+    }
+
+    /* Drop / Put from the pockets: the room reserves the piece while the menu is still open
+     * (aMR_ReserveFurniture) and builds it once the menu has closed (aMR_SetReserveFurniture,
+     * which writes the place table at once) */
+    for (int i = 0; i < aMR_RSV_FTR_NUM; i++) {
+        const aMR_rsv_ftr_c* r = &mr->rsv_ftr[i];
+        MechPlace* P = &F->place[i];
+
+        if (r->exist_flag && !F->prev_rsv[i]) {
+            P->pending = 1;
+            P->free_no = r->free_no;
+            P->layer = r->layer;
+            P->ftr_idx = r->ftr_name;
+            P->ux = f->ux;
+            P->uz = f->uz;
+            P->yaw = f->yaw;
+            P->until = f->ticks + 15000;
+        }
+        F->prev_rsv[i] = r->exist_flag != 0;
+        if (P->pending) {
+            if (f->menu_open) {
+                P->until = f->ticks + 15000; /* built only after the menu closes */
+            }
+            if (ftr_place_report(P)) {
+                P->pending = 0;
+            } else if (!r->exist_flag || (Sint32)(f->ticks - P->until) >= 0) {
+                /* the build failed (no bank) or never came */
+                P->pending = 0;
+                pca_log("MECH furniture reserve %d gave up", P->free_no);
+            }
+        }
+    }
+
     if (F->active) {
         int a_held = f->game != NULL && (f->game->pads[0].now.button & BUTTON_A) != 0;
         int st = mr->state;
 
-        F->switch_timer = mr->switch_timer;
+        /* tap or grab is the timer on the frame A comes up (music players and the NES set it
+         * to 14 there). After that frame the room forces it to 14 (A up, state 0) while the
+         * player is still in HOLD for a frame (players update before the room), which would
+         * make every tap look like a grab. */
+        if (a_held || !F->a_released) {
+            F->switch_timer = mr->switch_timer;
+        }
+        if (!a_held && !F->a_released) {
+            /* the release branch tries the layer-1 contact (a lamp on a table) first */
+            F->tap_id1 = -1;
+            if (mr->contact1.contact_flag && mr->contact1.ftrID >= 0 && mr->contact1.ftrID < aMR_NO_FTR_ID &&
+                mr->contact1.ftrID != F->id) {
+                F->tap_id1 = mr->contact1.ftrID;
+                F->tap_dir1 = mr->contact1.contact_direction;
+            }
+        }
+        if (!a_held) {
+            F->a_released = 1;
+        }
 
-        /* grab: A still held after 14 frames (music players also set the timer, on release) */
-        if (!F->grabbed && a_held && mr->switch_timer >= MR_GRAB_FRAMES && !mr->demo_flag &&
+        /* grab: A still held after 14 frames (music players also set the timer, on release).
+         * Held without a break: a tap on the NES leaves the player in HOLD with the timer
+         * set while "Would you like to play" is up, and the press that answers it is no grab. */
+        if (!F->grabbed && a_held && !F->a_released && !f->msg_open && !f->choice_open &&
+            mr->switch_timer >= MR_GRAB_FRAMES && !mr->demo_flag &&
             (st == MR_STATE_HELD || st == MR_STATE_PUSH_WAIT || st == MR_STATE_PULL_WAIT ||
              st == MR_STATE_PUSHING || st == MR_STATE_PULLING || st == MR_STATE_TURNING)) {
             int full = F->movable && (!s_ftr_grab_tip_given || pca_verbosity() >= 2);
@@ -2158,6 +3418,13 @@ static void ftr_update(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
                     pca_say("Got up", PCA_F_AMBIENT);
                 }
                 break;
+            /* B: Player_actor_CheckAndRequest_main_pickup_all (m_player_common.c_inc:7499) */
+            case mPlayer_INDEX_PICKUP_FURNITURE:
+                ftr_pickup_report(pl, 0);
+                break;
+            case mPlayer_INDEX_PICKUP_JUMP:
+                ftr_pickup_report(pl, 1);
+                break;
             default:
                 break;
         }
@@ -2177,8 +3444,8 @@ static void ftr_update(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
             move_keys(mv, sizeof(mv));
             ftr_keys(f->dir4, &push, &pull, &s1, &s2);
             snprintf(buf, sizeof(buf),
-                     "Tap %s to use, hold %s to grab, then push or pull with %s; push fully sideways to rotate, "
-                     "here %s or %s.",
+                     "Walk into it, then tap %s to use, hold %s to grab, then push or pull with %s; push fully "
+                     "sideways to rotate, here %s or %s.",
                      a_key(), a_key(), mv, s1, s2);
             pca_say(buf, PCA_F_AMBIENT);
             pca_set_context_text(buf);
@@ -2187,6 +3454,100 @@ static void ftr_update(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
         }
     } else {
         F->face_since = 0;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Wallpaper and carpet (player house rooms)                                 */
+/* ------------------------------------------------------------------------- */
+
+/* The house room's indoor actor behind its clip (its destructor clears the clip). */
+static MY_INDOOR_ACTOR* my_indoor_get(GAME_PLAY* play) {
+    aMI_Clip_c* clip = Common_Get(clip).my_indoor_clip;
+    MY_INDOOR_ACTOR* mi = clip != NULL ? clip->my_indoor_actor_p : NULL;
+
+    if (play == NULL || mi == NULL || !actor_in_part(play, (ACTOR*)mi, ACTOR_PART_FG) ||
+        mi->actor_class.id != mAc_PROFILE_MY_INDOOR) {
+        return NULL;
+    }
+    return mi;
+}
+
+/* "classic wall", "your own design". The wallpaper item is ITM_WALL00 + wall_num and the
+ * carpet ITM_CARPET00 + floor_num (aMI_ChangeWall / aMI_ChangeCarpet, ac_my_indoor.c:790-857). */
+static void decor_name(char* out, int size, int wall, int num, int orig) {
+    u16 item = (u16)((wall ? ITM_WALL00 : ITM_CARPET00) + num);
+
+    out[0] = '\0';
+    if (orig || (wall ? WALL_IS_MY_ORIG(num) : FLOOR_IS_MY_ORIG(num))) {
+        snprintf(out, size, "your own design");
+        return;
+    }
+    if (num >= 0 && (wall ? ITEM_IS_WALL(item) : ITEM_IS_CARPET(item))) {
+        pca_text_item_name(out, size, item);
+    }
+    if (out[0] == '\0') {
+        snprintf(out, size, wall ? "plain walls" : "plain floor");
+    }
+}
+
+/* Put on Wall / Spread on Floor swap the item on the A press; the room changes once the
+ * menu has closed (aMI_Change2ReservedWall / Floor), after the menu's "<choice>. Closed". */
+static void decor_changed(int wall, int old_num, int old_orig, int new_num, int new_orig) {
+    Private_c* priv = Common_Get(now_private);
+    u16 old_item = (u16)((wall ? ITM_WALL00 : ITM_CARPET00) + old_num);
+    char now[64], old[64];
+
+    int in_pockets = !old_orig && old_num >= 0 && (wall ? ITEM_IS_WALL(old_item) : ITEM_IS_CARPET(old_item)) &&
+                     priv != NULL && mPr_GetPossessionItemIdx(priv, old_item) >= 0;
+
+    decor_name(now, sizeof(now), wall, new_num, new_orig);
+    decor_name(old, sizeof(old), wall, old_num, old_orig);
+    if (new_orig || (wall ? WALL_IS_MY_ORIG(new_num) : FLOOR_IS_MY_ORIG(new_num))) {
+        /* a design: the menu said "Walls now show <design>" (mTG_nw_cover_proc) */
+        if (in_pockets) {
+            capitalize(old);
+            pca_sayf(PCA_F_USER, "%s went to your pockets", old);
+        }
+    } else if (in_pockets) {
+        pca_sayf(PCA_F_USER, "%s now %s; %s went to your pockets", wall ? "Wallpaper" : "Carpet", now, old);
+    } else {
+        pca_sayf(PCA_F_USER, "%s now %s, replacing %s", wall ? "Wallpaper" : "Carpet", now, old);
+    }
+    pca_log("MECH %s %d -> %d", wall ? "wallpaper" : "carpet", old_num, new_num);
+}
+
+static void decor_update(const PCAFrame* f, GAME_PLAY* play) {
+    MechDecor* D = &s_decor;
+    MY_INDOOR_ACTOR* mi = f->indoors ? my_indoor_get(play) : NULL;
+
+    if (mi == NULL) {
+        D->actor = NULL;
+        D->query = 0;
+        return;
+    }
+    if (mi == D->actor) {
+        if (mi->wall_num != D->wall || (mi->wall_is_original_design != 0) != D->wall_orig) {
+            decor_changed(1, D->wall, D->wall_orig, mi->wall_num, mi->wall_is_original_design != 0);
+        }
+        if (mi->floor_num != D->floor || (mi->floor_is_original_design != 0) != D->floor_orig) {
+            decor_changed(0, D->floor, D->floor_orig, mi->floor_num, mi->floor_is_original_design != 0);
+        }
+    }
+    D->actor = mi;
+    D->wall = mi->wall_num;
+    D->floor = mi->floor_num;
+    D->wall_orig = mi->wall_is_original_design != 0;
+    D->floor_orig = mi->floor_is_original_design != 0;
+
+    /* Alt+F: the world module said what is underfoot; add the room's decor after it */
+    if (D->query) {
+        char c[64], w[64];
+
+        D->query = 0;
+        decor_name(c, sizeof(c), 0, D->floor, D->floor_orig);
+        decor_name(w, sizeof(w), 1, D->wall, D->wall_orig);
+        pca_sayf(PCA_F_USER, "Carpet: %s. Wallpaper: %s", c, w);
     }
 }
 
@@ -2242,15 +3603,17 @@ static int ftr_help(const PCAFrame* f, char* out, int size) {
     }
     if (mr->room_info.owner_flag) {
         snprintf(out, size,
-                 "Furniture. Face the middle of one side. Tap %s to use it, hold %s to grab it, then push or pull "
-                 "with %s; push fully sideways to rotate it, letting go of the keys between turns. %s picks it up. "
-                 "Walk into the front of a chair, or into a bed, to sit or lie down. Storage and music players only "
-                 "work from the front; F says which way the front faces.",
-                 a, a, mv, key_name(g_pc_keybindings.b));
+                 "Furniture. Walk into the middle of one side until you touch it; from a step away %s does nothing. "
+                 "Then tap %s to use it, or hold %s to grab it and push or pull with %s; push fully sideways to "
+                 "rotate it, letting go of the keys between turns. %s picks it up. Walk into the front of a chair, "
+                 "or into a bed, to sit or lie down. Storage and music players only work from the front; F says "
+                 "which way the front faces. %s names the carpet and wallpaper.",
+                 a, a, a, mv, key_name(g_pc_keybindings.b), pca_action_key_name(PCA_ACT_READ_STANDING));
     } else {
         snprintf(out, size,
-                 "Furniture. Face the middle of one side and tap %s to use it. Walk into the front of a chair, or "
-                 "into a bed, to sit or lie down. Furniture can only be moved in player houses.",
+                 "Furniture. Walk into the middle of one side until you touch it, then tap %s to use it. Walk into "
+                 "the front of a chair, or into a bed, to sit or lie down. Furniture can only be moved in player "
+                 "houses.",
                  a);
     }
     return 1;
@@ -2314,10 +3677,13 @@ static int mech_help(const PCAFrame* f, int tap) {
             snprintf(bite, sizeof(bite), "Three quick beeps are the bite: press %s at once.", a);
         }
         snprintf(buf, sizeof(buf),
-                 "%sFishing rod. Face water and press %s to cast; the bobber lands about 2 and a half tiles ahead "
-                 "and I say where the fish shadows are, F repeats it. A fish only notices a bobber in front of its "
-                 "nose. A soft single blip is a nibble: wait, pressing now scares it off. %s Fishing assist is %s; "
-                 "change it with Escape, Settings, Access tab.",
+                 "%sFishing rod. Face water and press %s to cast; the bobber lands about 2 and a half tiles ahead. "
+                 "Before casting, F says where it would land. Then I say where the fish shadows are, F repeats it. "
+                 "A fish notices the bobber only about 1 tile in front of its nose, some only straight ahead; in "
+                 "range means it can see it. Too close and the splash scares it. In rivers fish face upstream and "
+                 "the bobber drifts down, so cast just upstream of the shadow. A soft single blip is a nibble: "
+                 "wait, pressing now scares it off. %s Fishing assist is %s; change it with Escape, Settings, "
+                 "Access tab.",
                  idx == mPlayer_INDEX_RELAX_ROD ? "Line in the water. " : "", a, bite, assist_name());
     } else if ((idx >= mPlayer_INDEX_SLIP_NET && idx <= mPlayer_INDEX_PUTAWAY_NET) || e == ITM_NET ||
                e == ITM_GOLDEN_NET) {
@@ -2328,21 +3694,25 @@ static int mech_help(const PCAFrame* f, int tap) {
             snprintf(ready, sizeof(ready), "Net ready: release %s to swing. ", a);
         }
         snprintf(buf, sizeof(buf),
-                 "%sBug net. %s Hold %s to ready the net, keep holding it and walk to creep closer, then release "
-                 "%s to swing. A repeating beep points to the nearest bug within 8 tiles, and tree bugs must be "
-                 "caught from the side they face.",
+                 "%sBug net. %s Every step makes a bug more nervous; standing still calms it. Hold %s to ready the "
+                 "net, a soft tick, keep holding it and walk to creep closer, then release %s to swing. A "
+                 "repeating beep points to the nearest bug within 8 tiles. Tree bugs must be caught from the side "
+                 "they face, usually south. Right at a trunk a fresh %s press shakes the tree and scares the bug: "
+                 "start holding %s a step or two away, creep in, then release.",
                  ready,
-                 slow_walk_available() ? "Approach slowly: hold Right Shift while you walk, and stop when I say "
-                                         "slow down."
-                                       : "Approach in short steps, and stop when I say slow down.",
-                 a, a);
+                 slow_walk_available() ? "Approach slowly: hold Right Shift while you walk, and stand still when I "
+                                         "warn you."
+                                       : "Approach in short steps, and stand still when I warn you.",
+                 a, a, a, a);
     } else if ((idx >= mPlayer_INDEX_DIG_SCOOP && idx <= mPlayer_INDEX_PUTIN_SCOOP) || e == ITM_SHOVEL ||
                e == ITM_GOLDEN_SHOVEL) {
         snprintf(buf, sizeof(buf),
                  "Shovel. %s digs or fills the spot you face: bare ground becomes a hole, a hole gets filled in, a "
-                 "crack marks something buried, so dig there, and flowers, saplings and stumps are dug up. F says "
-                 "what you face. To bury an item, dig a hole, then choose Bury on the item in your pockets; "
-                 "saplings and flower seeds have Plant.",
+                 "crack marks something buried, so dig there. Flowers, weeds, saplings and stumps are dug up and "
+                 "thrown away. Stone, rocks, trees and cliffs can't be dug. Facing diagonally, the shovel digs the "
+                 "diagonal tile. After digging something up you turn to face south, so check with F before "
+                 "filling. To bury an item, dig a hole, then choose Bury on the item in your pockets; saplings and "
+                 "flower seeds have Plant. Bury fruit in a hole to grow a fruit tree.",
                  a);
     } else if ((idx >= mPlayer_INDEX_SWING_AXE && idx <= mPlayer_INDEX_BROKEN_AXE) || e == ITM_AXE ||
                (e >= ITM_AXE_USE_1 && e <= ITM_AXE_USE_7) || e == ITM_GOLDEN_AXE) {
@@ -2386,6 +3756,8 @@ static void mech_reset_scene(void) {
     /* furniture session state belongs to the room; the one-time tips do not */
     memset(&s_ftr, 0, sizeof(s_ftr));
     s_ftr.last_move = -1;
+    s_ftr.tap_id1 = -1;
+    memset(&s_decor, 0, sizeof(s_decor));
 }
 
 void pca_mech_init(void) {
@@ -2424,14 +3796,19 @@ void pca_mech_update(const PCAFrame* f) {
     }
 
     bees_update(f, play);
-    player_edges(f, pl);
+    player_edges(f, play, pl);
+    equip_update(f, play);
+    shovel_update(f, pl);
+    plant_watch_update(f);
+    cast_hint_update(f);
     drops_process(f);
-    bugs_update(f, play);
+    bugs_update(f, play, pl);
     moneyrock_update(f);
     balloon_update(f, play);
     snowman_update(f, play, pl);
     aerobics_update(f, pl);
     ftr_update(f, play, pl);
+    decor_update(f, play);
 
     S.prev_idx = f->main_index;
 }
@@ -2446,7 +3823,23 @@ int pca_mech_action(int action, const PCAFrame* f) {
     switch (action) {
         case PCA_ACT_READ_FACING:
             /* while the line is in the water, F reads the shadows around the bobber */
-            return fish_read(f);
+            if (fish_read(f)) {
+                return 1;
+            }
+            /* rod out, no line: the world module names the faced tile, then the next
+             * update adds where a cast lands */
+            if (f->player_free && !f->indoors && rod_equipped() && f->main_index >= mPlayer_INDEX_WAIT &&
+                f->main_index <= mPlayer_INDEX_DASH) {
+                S.cast_hint_pending = 1;
+            }
+            return 0;
+        case PCA_ACT_READ_STANDING:
+            /* in a house room the world module names the floor; the next update adds the
+             * carpet and wallpaper (decor_update) */
+            if (f->indoors && !f->menu_open && !f->msg_open) {
+                s_decor.query = 1;
+            }
+            return 0;
         default:
             return 0;
     }

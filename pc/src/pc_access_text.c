@@ -31,6 +31,8 @@
 #include "m_actor.h"
 #include "m_private.h"
 #include "m_needlework.h"
+#include "m_field_info.h"
+#include "m_house.h"
 
 /* ------------------------------------------------------------------------- */
 /* Charset                                                                   */
@@ -660,6 +662,57 @@ static int item_base(u16 item, char* out, int size, int* article, int* stack_kin
         }
         *article = (vowel_article(out)[1] == 'n') ? mIN_ARTICLE_AN : mIN_ARTICLE_A;
         return count;
+    }
+
+    /* wearing your own design: the hand / clothes slot holds RSV_CLOTH and
+     * cloth.idx is 0x100 + the design (mHD_sasu2_move) */
+    if (ITEM_IS_RSVCLOTH(item)) {
+        Private_c* priv = Common_Get(now_private);
+        char design[64];
+
+        design[0] = '\0';
+        if (priv && ITEM_IS_RSVCLOTH(priv->cloth.item) && (priv->cloth.idx & 0x100)) {
+            game_name_decode(design, sizeof(design), priv->my_org[priv->cloth.idx & 7].name,
+                             mNW_ORIGINAL_DESIGN_NAME_LEN, 1);
+        }
+        if (design[0]) {
+            snprintf(out, (size_t)size, "your design %s", design);
+        } else {
+            out_str(out, size, "your own design");
+        }
+        return count;
+    }
+
+    /* own-design mannequins and umbrellas show a design of the house owner
+     * (aMyfmanekin_dma, aMFU_dma); elsewhere name them from your own */
+    if (ITEM_IS_MYMANNIQUIN(item) || ITEM_IS_MYUMBRELLA(item)) {
+        int mannequin = ITEM_IS_MYMANNIQUIN(item);
+        int no = ((item - (mannequin ? FTR_CLOTH_MANNIQUIN_MY_ORIGINAL0 : FTR_MYUMBRELLA_START)) >> 2) & 7;
+        Private_c* priv = Common_Get(now_private);
+        char design[64];
+
+        if (g_pca.game_class == PCA_GAME_PLAY && mFI_IS_PLAYER_ROOM(mFI_GetFieldId())) {
+            int pl = mHS_get_pl_no(mFI_GET_PLAYER_ROOM_NO(mFI_GetFieldId()));
+            if (pl >= 0 && pl < PLAYER_NUM) {
+                priv = &Save_Get(private_data[pl]);
+            }
+        }
+        design[0] = '\0';
+        if (priv) {
+            game_name_decode(design, sizeof(design), priv->my_org[no].name, mNW_ORIGINAL_DESIGN_NAME_LEN, 1);
+        }
+        if (design[0]) {
+            if (mannequin) {
+                snprintf(out, (size_t)size, "mannequin wearing %s", design);
+            } else if (contains_nocase(design, "umbrella") || contains_nocase(design, "parasol")) {
+                out_str(out, size, design);
+            } else {
+                snprintf(out, (size_t)size, "%s umbrella", design);
+            }
+            *article = (vowel_article(out)[1] == 'n') ? mIN_ARTICLE_AN : mIN_ARTICLE_A;
+            return count;
+        }
+        /* no design name: the ROM name below */
     }
 
     /* mIN_copy_name_str leaves dst untouched for scenery / structures / NPC ids */

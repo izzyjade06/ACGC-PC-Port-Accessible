@@ -109,6 +109,9 @@ typedef struct {
     char ch_sig[PC_ACCESS_SPEECH_MAX];
     int answer_idx;
     char answer[DLG_OPT_MAX];
+    /* A / B pressed while the page was still typing (mMsg_INDEX_CURSOL):
+     * the game ignores it (mMsg_Check_ScrollOrder runs in NORMAL only) */
+    int early_press;
 } PCADlgState;
 
 static PCADlgState s;
@@ -127,6 +130,7 @@ static Uint32 s_recent_ticks = 0;
 static u32 s_user_presses = 0;
 static u32 s_presses_at_page = 0;
 static Uint32 s_edge_ticks = 0;     /* last choice edge cue */
+static int s_early_hint_given = 0;  /* the "Space works now" tick was explained (once per run) */
 
 #define DLG_ADVANCE_BUTTONS                                                                              \
     (PAD_BUTTON_A | PAD_BUTTON_B | PAD_BUTTON_UP | PAD_BUTTON_DOWN | PAD_BUTTON_LEFT | PAD_BUTTON_RIGHT)
@@ -1145,7 +1149,9 @@ static void choice_update(mMsg_Window_c* w, const PCADlgSegInfo* si) {
             out[0] = '\0';
             append_text(out, sizeof(out), &len, NULL, pca_verbosity() >= 2 ? "Choices:" : "");
             append_text(out, sizeof(out), &len, " ", sig);
-            if (s.ch_sel > 0) {
+            /* the first option is often the risky one (Save & Quit): say
+             * which is selected unless terse */
+            if (s.ch_sel > 0 || pca_verbosity() >= 1) {
                 choice_selected(ch, sel, sizeof(sel));
                 append_text(out, sizeof(out), &len, ". ", sel);
             }
@@ -1176,6 +1182,7 @@ static void choice_update(mMsg_Window_c* w, const PCADlgSegInfo* si) {
             s.answer_idx = pick;
             choice_option(ch, pick, s.answer, sizeof(s.answer));
             pca_log("DLG choice picked %d: %s", pick, s.answer);
+            /* full pockets, "Let it go": mech says "Released the <name>" */
         } else {
             pca_log("DLG choice closed without an answer");
         }
@@ -1276,6 +1283,29 @@ void pca_dialog_update(const PCAFrame* f) {
         s.appear_polls = (s.main_index == mMsg_INDEX_APPEAR) ? s.appear_polls + 1 : 1;
     } else {
         s.appear_polls = 0;
+    }
+    /* an advance press while the text is still being written does nothing:
+     * tick once it has finished and the press would work (only after such
+     * a press, so ordinary pages stay quiet) */
+    if (s.main_index == mMsg_INDEX_CURSOL && mi == mMsg_INDEX_CURSOL && f->game != NULL &&
+        (f->game->pads[0].on.button & (BUTTON_A | BUTTON_B)) && w->choice_window.main_index == mChoice_MAIN_HIDE) {
+        s.early_press = 1;
+    } else if (s.main_index == mMsg_INDEX_CURSOL && mi != mMsg_INDEX_CURSOL) {
+        if (s.early_press && mi == mMsg_INDEX_NORMAL && !s_quiet) {
+            pc_access_audio_tone(990.0f, 40, 0.25f, 0.0f);
+            pca_log("DLG ready tick after an early press");
+            if (!s_early_hint_given) {
+                char akey[48], bkey[48];
+                s_early_hint_given = 1;
+                pca_text_pad_key(akey, sizeof(akey), PAD_BUTTON_A);
+                pca_text_pad_key(bkey, sizeof(bkey), PAD_BUTTON_B);
+                /* B latches fast text (m_msg_cursol.c_inc, PC_ENHANCEMENTS) */
+                pca_sayf(0, "%s works now. It does nothing until the text has finished appearing; this tick marks "
+                         "that moment. %s makes the text appear faster.", akey[0] ? akey : "A",
+                         bkey[0] ? bkey : "B");
+            }
+        }
+        s.early_press = 0;
     }
     s.main_index = mi;
     s.visible = mi == mMsg_INDEX_APPEAR || mi == mMsg_INDEX_NORMAL || mi == mMsg_INDEX_CURSOL ||

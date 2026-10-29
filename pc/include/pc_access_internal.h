@@ -276,6 +276,9 @@ int  pca_world_field_bounds(int* ux0, int* uz0, int* ux1, int* uz1); /* inclusiv
 void pca_world_acre_label(int bx, int bz, char* out, int size);      /* "C-3" (outdoors) */
 void pca_world_location_name(char* out, int size);            /* "Town, acre C-3" / "Tom Nook's store" */
 const char* pca_scene_name(int scene);
+/* 0 when WARP unit item `it` leads nowhere real (the basement door every
+ * house's door data lists, where no stairs were built); 1 otherwise. */
+int  pca_world_warp_present(u16 it);
 
 /* ------------------------------------------------------------------------- */
 /* nav: pathfinding / movement (pc_access_nav.c)                             */
@@ -292,6 +295,9 @@ const char* pca_nav_arrival_name(void);
 /* Start walking to a unit. adjacent=1 stops on the nearest walkable neighbour
  * and faces the target. Returns 0 (and speaks why) if no path. */
 int  pca_nav_walk_to(int ux, int uz, int adjacent, const char* label);
+/* Walk onto a unit (adjacent=0), then turn to face yaw (0 = south, 0x4000 =
+ * east) before "Arrived": a fishing spot, where the cast lands ahead. */
+int  pca_nav_walk_to_facing(int ux, int uz, s16 yaw, const char* label);
 void pca_nav_cancel(const char* reason);   /* NULL = silent */
 int  pca_nav_active(void);
 /* Walking distance in tiles from the player (-1 unreachable); uses a cached flood fill. */
@@ -319,6 +325,31 @@ u16  pca_pad_user_pressed(void);                /* real buttons newly pressed th
 /* ------------------------------------------------------------------------- */
 
 void pca_tracker_invalidate(void);          /* rescan next frame (scene change, FG change) */
+/* 1 while the tracker lines the player up after an End walk (its push or
+ * turn ends with how to use the target); the facing reader waits. */
+int  pca_tracker_lining_up(void);
+/* 1 when the tracker said a "Press Space ..." line at or after ticks t. */
+int  pca_tracker_hinted_since(Uint32 t);
+
+/* ------------------------------------------------------------------------- */
+/* mech (pc_access_mech.c)                                                   */
+/* ------------------------------------------------------------------------- */
+
+/* What a fishing cast from world (x, y, z) facing yaw would do, with the game's own
+ * water test and fish notice test. Writes a short phrase ("Cast lands in the river.
+ * Medium shadow, 1 north of where it lands, facing it, in range") when out != NULL. */
+enum {
+    PCA_CAST_NONE = 0,  /* not in a play scene / indoors */
+    PCA_CAST_DRY,       /* the cast fails: no water 100 units ahead */
+    PCA_CAST_WATER,     /* lands in water, no shadow within 4 tiles of it */
+    PCA_CAST_SCARE,     /* the splash would scare the nearest shadow */
+    PCA_CAST_SEEN,      /* the nearest shadow would notice the bobber */
+    PCA_CAST_UNSEEN,    /* the nearest shadow would not notice it (too far / not in front) */
+};
+int  pca_mech_cast_predict(float x, float y, float z, s16 yaw, char* out, int size);
+/* The unit a shovel press would act on (the game's pick of the 8 neighbours by angle,
+ * so it can be diagonal). 0 when no shovel is in hand or not outdoors. */
+int  pca_mech_scoop_unit(int* ux, int* uz);
 
 /* ------------------------------------------------------------------------- */
 /* hooks called from game / PC code                                          */

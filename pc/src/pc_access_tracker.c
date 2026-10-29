@@ -33,6 +33,12 @@
  * on arrival, as aHUS_odekake_check does), out points at where the game last
  * placed them, and the walk switches to the villager once they appear.
  *
+ * End on a fish shadow walks to a casting spot: a unit and facing from which
+ * the cast (100 units ahead) lands about 30 units in front of the fish's
+ * nose, past its splash scare. End on a tree bug stops two units out on the
+ * side it faces. Ponds, the nearest river bank, ocean shore and waterfall
+ * are landmarks.
+ *
  * Museum exhibits (gaps G4) come from the game's static tables; the FG units
  * they face are skipped so nothing is listed twice. While the intro's house
  * choice runs, the four player houses are named by direction and state and
@@ -46,6 +52,7 @@
 #include "pc_settings.h"
 #include "pc_keybindings.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +62,7 @@
 #include "m_play.h"
 #include "m_actor.h"
 #include "m_common_data.h"
+#include "m_collision_bg.h"
 #include "m_field_info.h"
 #include "m_name_table.h"
 #include "m_npc.h"
@@ -71,6 +79,7 @@
 #include "m_room_type.h"
 #include "m_museum_display.h"
 #include "m_player.h"
+#include "m_player_lib.h"
 #include "m_demo.h"
 #include "m_event.h"
 #include "ac_npc.h"
@@ -206,6 +215,8 @@ typedef struct {
     s16 gx, gz;       /* walk target unit */
     s8 cat;           /* PCACategory (doors are folded into BUILDING) */
     s8 adjacent;      /* pca_nav_walk_to adjacent flag */
+    s8 face;          /* walk onto (gx, gz), then turn to face_yaw (tree bugs) */
+    u16 face_yaw;
     s16 dist;         /* walking distance in tiles, -1 unreachable, -2 not computed */
     s16 sortd;        /* sort distance in tenths of a tile */
     u8 anm;           /* resident entries: villager index + 1 */
@@ -292,6 +303,7 @@ static int s_walking = 0;
 static u32 s_walk_key = 0;
 static Uint32 s_walk_start = 0;
 static int s_walk_gx = 0, s_walk_gz = 0, s_walk_adj = 0;
+static int s_walk_face = 0;       /* the walk ends turned to a set facing (casting spot, tree bug) */
 static TrkApproach s_walk_ap;     /* approach to run when the walk arrives */
 static char s_walk_label[TRK_NAME];
 /* walking to a character (live actor or resident entry) */
@@ -488,6 +500,8 @@ static TrkObj* add_obj(u32 key, int cat, int ux, int uz, int gx, int gz, int adj
     o->gx = (s16)gx;
     o->gz = (s16)gz;
     o->adjacent = (s8)(adjacent ? 1 : 0);
+    o->face = 0;
+    o->face_yaw = 0;
     o->dist = -2;
     o->sortd = 0;
     o->anm = 0;
@@ -551,7 +565,8 @@ static int obj_path_dist(const TrkObj* o) {
 
 static void steps_text(const TrkObj* o, int dist, char* out, int size) {
     if (dist == -1) {
-        snprintf(out, size, "not reachable");
+        /* a shadow out in the water may still be in reach of a cast (End) */
+        snprintf(out, size, o->cat == PCA_CAT_FISH ? "out in the water" : "not reachable");
     } else if (dist < 0) {
         out[0] = '\0';
     } else if (dist == 0) {
@@ -952,7 +967,7 @@ static void struct_info(u16 sid, TrkStructInfo* si) {
         case GHOG: si->cls = TRK_SC_POI; si->name = "Groundhog Day stand"; break;
         case BRIDGE_A0:
         case BRIDGE_A1: si->cls = TRK_SC_POI; si->name = "Bridge"; break;
-        case FLAG: si->cls = TRK_SC_POI; si->name = "Town flag"; break;
+        case FLAG: si->cls = TRK_SC_POI; si->name = "Island flag"; break; /* only on the island (m_island.c:293) */
         default: break; /* trains, waterfalls */
     }
 }
@@ -1334,6 +1349,9 @@ static void add_warp(const PCAFrame* f, int ux, int uz, u16 it) {
     char name[TRK_NAME];
     int cat;
 
+    if (!pca_world_warp_present(it)) {
+        return; /* a starter house's basement door: no stairs were built */
+    }
     /* exits are two or more units wide: keep one entry per door (an
      * unreachable twin with the same name is also dropped in finish_scan) */
     for (int i = 0; i < s_nwarp; i++) {
@@ -1488,8 +1506,8 @@ static void fg_unit(const PCAFrame* f, int ux, int uz, u16 it, int buried, int f
         default:
             break;
     }
-    if (cat == PCA_CAT_FURNITURE && f->indoors && f->scene == SCENE_MUSEUM_ROOM_FOSSIL) {
-        cat = PCA_CAT_SIGN; /* fossil stands: exhibits are under Signs in every museum room */
+    if ((cat == PCA_CAT_SIGN || cat == PCA_CAT_FURNITURE) && f->indoors && f->scene == SCENE_MUSEUM_ROOM_FOSSIL) {
+        return; /* fossil stands: listed from the talk table (scan_museum), one entry each */
     }
     if (!cat_valid(cat) || s_cat_rank[cat] < 0) {
         return;
@@ -1681,6 +1699,195 @@ static void scan_poi_kinds(const PCAFrame* f) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Water landmarks: ponds, the river, the sea, waterfalls                    */
+/* ------------------------------------------------------------------------- */
+
+#define TRK_POND_MAX   16
+#define TRK_SHORE_MAX  2048
+#define TRK_FIELD_UNITS (112 * 160)
+
+enum { TRK_W_RIVER, TRK_W_SEA, TRK_W_FALL, TRK_W_KINDS };
+
+/* Per town field (water never changes): each pond's middle, and the water
+ * units of each kind that touch land (where you stand to fish). */
+static struct {
+    int valid;
+    const void* fd;
+    u16 field_id;
+    int npond;
+    s16 pond_x[TRK_POND_MAX], pond_z[TRK_POND_MAX];
+    int nshore[TRK_W_KINDS];
+    s16 shore[TRK_W_KINDS][TRK_SHORE_MAX][2];
+} s_water;
+
+static u8 s_wseen[TRK_FIELD_UNITS];
+static s16 s_wstack[TRK_FIELD_UNITS][2];
+
+static int water_attr(int ux, int uz, int x1, int z1) {
+    if (ux < 0 || uz < 0 || ux > x1 || uz > z1) {
+        return -1;
+    }
+    return mFI_UtNum2UtCol(ux, uz)->data.unit_attribute;
+}
+
+static int attr_river(int a) {
+    return a >= mCoBG_ATTRIBUTE_RIVER_N && a <= mCoBG_ATTRIBUTE_RIVER_NE;
+}
+
+/* Ponds are still water (mCoBG_ATTRIBUTE_WATER) inside a rim of flowing
+ * units, the rule the world module names them by. */
+static int pond_rim(int ux, int uz, int x1, int z1) {
+    for (int dz = -2; dz <= 2; dz++) {
+        for (int dx = -2; dx <= 2; dx++) {
+            if (water_attr(ux + dx, uz + dz, x1, z1) == mCoBG_ATTRIBUTE_WATER) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void water_build(int x1, int z1) {
+    static const int dx4[4] = { 0, 1, 0, -1 };
+    static const int dz4[4] = { 1, 0, -1, 0 };
+    int w = x1 + 1;
+
+    memset(s_wseen, 0, sizeof(s_wseen));
+    s_water.npond = 0;
+    memset(s_water.nshore, 0, sizeof(s_water.nshore));
+    for (int z = 0; z <= z1; z++) {
+        for (int x = 0; x <= x1; x++) {
+            int a = water_attr(x, z, x1, z1);
+            int kind = -1;
+
+            if (a == mCoBG_ATTRIBUTE_WATER && !s_wseen[z * w + x] && s_water.npond < TRK_POND_MAX) {
+                /* flood one pond's still water; keep the unit nearest its middle */
+                int sp = 0, cnt = 0, bx = x, bz = z;
+                long sx = 0, sz = 0;
+                float best = 1e9f;
+
+                s_wseen[z * w + x] = 1;
+                s_wstack[sp][0] = (s16)x;
+                s_wstack[sp][1] = (s16)z;
+                sp++;
+                while (sp > 0) {
+                    int cx, cz;
+                    sp--;
+                    cx = s_wstack[sp][0];
+                    cz = s_wstack[sp][1];
+                    sx += cx;
+                    sz += cz;
+                    cnt++;
+                    for (int k = 0; k < 4; k++) {
+                        int nx = cx + dx4[k], nz = cz + dz4[k];
+                        if (water_attr(nx, nz, x1, z1) == mCoBG_ATTRIBUTE_WATER && !s_wseen[nz * w + nx] &&
+                            sp < TRK_FIELD_UNITS) {
+                            s_wseen[nz * w + nx] = 1;
+                            s_wstack[sp][0] = (s16)nx;
+                            s_wstack[sp][1] = (s16)nz;
+                            sp++;
+                        }
+                    }
+                }
+                /* the still-water unit nearest the region's middle (within 3) */
+                for (int dz = -3; dz <= 3; dz++) {
+                    for (int dx = -3; dx <= 3; dx++) {
+                        int px = (int)(sx / cnt) + dx, pz = (int)(sz / cnt) + dz;
+                        float d = (float)(dx * dx + dz * dz);
+                        if (d < best && water_attr(px, pz, x1, z1) == mCoBG_ATTRIBUTE_WATER) {
+                            best = d;
+                            bx = px;
+                            bz = pz;
+                        }
+                    }
+                }
+                s_water.pond_x[s_water.npond] = (s16)bx;
+                s_water.pond_z[s_water.npond] = (s16)bz;
+                s_water.npond++;
+            }
+            if (a == mCoBG_ATTRIBUTE_SEA) {
+                kind = TRK_W_SEA;
+            } else if (a == mCoBG_ATTRIBUTE_WATERFALL) {
+                kind = TRK_W_FALL;
+            } else if (attr_river(a) && !pond_rim(x, z, x1, z1)) {
+                kind = TRK_W_RIVER;
+            }
+            if (kind < 0 || s_water.nshore[kind] >= TRK_SHORE_MAX) {
+                continue;
+            }
+            for (int k = 0; k < 4; k++) {
+                int na = water_attr(x + dx4[k], z + dz4[k], x1, z1);
+                if (na >= 0 && !mCoBG_CheckWaterAttribute((u32)na) && na != mCoBG_ATTRIBUTE_WATERFALL) {
+                    /* touches land */
+                    s_water.shore[kind][s_water.nshore[kind]][0] = (s16)x;
+                    s_water.shore[kind][s_water.nshore[kind]][1] = (s16)z;
+                    s_water.nshore[kind]++;
+                    break;
+                }
+            }
+        }
+    }
+    pca_log("TRACK water: %d ponds, shore units river=%d sea=%d waterfall=%d", s_water.npond,
+            s_water.nshore[TRK_W_RIVER], s_water.nshore[TRK_W_SEA], s_water.nshore[TRK_W_FALL]);
+}
+
+/* Shore unit of `kind` nearest the player that has a neighbour one can walk
+ * to (the island's shore from town is not); 0 when none. */
+static int water_nearest(const PCAFrame* f, int kind, int* ox, int* oz) {
+    static const int dx4[4] = { 0, 1, 0, -1 };
+    static const int dz4[4] = { 1, 0, -1, 0 };
+    int best = 0x7FFFFFFF, found = 0;
+
+    for (int i = 0; i < s_water.nshore[kind]; i++) {
+        int x = s_water.shore[kind][i][0], z = s_water.shore[kind][i][1];
+        int d = (x - f->ux) * (x - f->ux) + (z - f->uz) * (z - f->uz);
+
+        if (d >= best) {
+            continue;
+        }
+        for (int k = 0; k < 4; k++) {
+            int nx = x + dx4[k], nz = z + dz4[k];
+            if (pca_world_unit_walkable(nx, nz) && pca_nav_path_distance(nx, nz) >= 0) {
+                best = d;
+                *ox = x;
+                *oz = z;
+                found = 1;
+                break;
+            }
+        }
+    }
+    return found;
+}
+
+/* Each pond, and the nearest river bank, ocean shore and waterfall one can
+ * walk to: landmarks to fish from (the world names their water the same). */
+static void scan_water(const PCAFrame* f) {
+    static const char* const kind_name[TRK_W_KINDS] = { "River", "Ocean", "Waterfall" };
+    int x0, z0, x1, z1;
+
+    if (f->indoors || f->scene != SCENE_FG || !pca_world_field_bounds(&x0, &z0, &x1, &z1) ||
+        (x1 + 1) * (z1 + 1) > TRK_FIELD_UNITS) {
+        return;
+    }
+    if (!s_water.valid || s_water.fd != (const void*)g_fdinfo || s_water.field_id != mFI_GetFieldId()) {
+        s_water.valid = 1;
+        s_water.fd = (const void*)g_fdinfo;
+        s_water.field_id = mFI_GetFieldId();
+        water_build(x1, z1);
+    }
+    for (int i = 0; i < s_water.npond; i++) {
+        add_obj(TRK_KEY(TRK_K_POI, 0x400u + (u32)i), PCA_CAT_POI, s_water.pond_x[i], s_water.pond_z[i],
+                s_water.pond_x[i], s_water.pond_z[i], 1, "Pond");
+    }
+    for (int k = 0; k < TRK_W_KINDS; k++) {
+        int x, z;
+        if (water_nearest(f, k, &x, &z)) {
+            add_obj(TRK_KEY(TRK_K_POI, 0x500u + (u32)k), PCA_CAT_POI, x, z, x, z, 1, kind_name[k]);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* Actors                                                                    */
 /* ------------------------------------------------------------------------- */
 
@@ -1764,22 +1971,139 @@ static void scan_npcs(GAME_PLAY* play) {
     }
 }
 
-static void scan_insects(GAME_PLAY* play) {
+/* Tree bugs: the net reaches them only from the side they face (within 90
+ * degrees, aINS_get_catch_range_sub, ac_insect_move.c_inc:289-334), and a
+ * fresh Space press within 40 units of the trunk shakes the tree instead
+ * (m_player_common.c_inc:6208-6230). Waiting, they face world.angle.y,
+ * which they never set: south. */
+static int bug_on_tree(int type) {
+    switch (type) {
+        case aINS_INSECT_TYPE_ROBUST_CICADA:
+        case aINS_INSECT_TYPE_WALKER_CICADA:
+        case aINS_INSECT_TYPE_EVENING_CICADA:
+        case aINS_INSECT_TYPE_BROWN_CICADA:
+        case aINS_INSECT_TYPE_BEE:
+        case aINS_INSECT_TYPE_DRONE_BEETLE:
+        case aINS_INSECT_TYPE_DYNASTID_BEETLE:
+        case aINS_INSECT_TYPE_FLAT_STAG_BEETLE:
+        case aINS_INSECT_TYPE_JEWEL_BEETLE:
+        case aINS_INSECT_TYPE_LONGHORN_BEETLE:
+        case aINS_INSECT_TYPE_SAW_STAG_BEETLE:
+        case aINS_INSECT_TYPE_MOUNTAIN_BEETLE:
+        case aINS_INSECT_TYPE_GIANT_BEETLE:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static const char* yaw_compass(u16 yaw);
+
+/* Where a bug is, as it looks: ", on a tree, catch it from the south",
+ * ", hanging from a tree", ", on the water", ", on a flower", ", on a rock",
+ * ", flying", ", flying away", ", underground" or "" (on the ground). */
+static void bug_place(const aINS_INSECT_ACTOR* ins, int ux, int uz, char* out, int size) {
+    char what[64];
+    int cat;
+
+    out[0] = '\0';
+    if (ins->insect_flags.bit_1) {
+        snprintf(out, size, ", flying away"); /* set as each kind starts to flee (ac_ins_*.c) */
+        return;
+    }
+    if (bug_on_tree(ins->type)) {
+        snprintf(out, size, ", on a tree, catch it from the %s",
+                 yaw_compass((u16)ins->tools_actor.actor_class.world.angle.y));
+        return;
+    }
+    switch (ins->type) {
+        case aINS_INSECT_TYPE_BAGWORM:
+        case aINS_INSECT_TYPE_SPIDER:
+            snprintf(out, size, ", hanging from a tree");
+            return;
+        case aINS_INSECT_TYPE_POND_SKATER:
+            snprintf(out, size, ", on the water");
+            return;
+        case aINS_INSECT_TYPE_MOLE_CRICKET:
+            /* ac_ins_kera.c: dug in (the same actions as mech's ins_hidden) */
+            if (ins->action == 2 || (ins->action >= 4 && ins->action <= 6)) {
+                snprintf(out, size, ", underground");
+            }
+            return;
+        default:
+            break;
+    }
+    what[0] = '\0';
+    cat = pca_world_describe_unit(ux, uz, what, sizeof(what));
+    if (cat == PCA_CAT_FLOWER) {
+        snprintf(out, size, ", on a flower");
+    } else if (cat == PCA_CAT_ROCK) {
+        snprintf(out, size, ", on a rock");
+    } else if (cat == PCA_CAT_TREE) {
+        snprintf(out, size, ", on a tree");
+    } else {
+        switch (ins->type) {
+            case aINS_INSECT_TYPE_COMMON_BUTTERFLY:
+            case aINS_INSECT_TYPE_YELLOW_BUTTERFLY:
+            case aINS_INSECT_TYPE_TIGER_BUTTERFLY:
+            case aINS_INSECT_TYPE_PURPLE_BUTTERFLY:
+            case aINS_INSECT_TYPE_COMMON_DRAGONFLY:
+            case aINS_INSECT_TYPE_RED_DRAGONFLY:
+            case aINS_INSECT_TYPE_DARNER_DRAGONFLY:
+            case aINS_INSECT_TYPE_BANDED_DRAGONFLY:
+            case aINS_INSECT_TYPE_FIREFLY:
+            case aINS_INSECT_TYPE_MOSQUITO:
+                snprintf(out, size, ", flying");
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+/* A tree bug's walk goal: two units out on the side it faces (outside the
+ * 40-unit shake reach, inside the side the net needs), facing it. 0 when no
+ * such unit can be stood on and reached. */
+static int bug_tree_spot(const aINS_INSECT_ACTOR* ins, int ux, int uz, int* gx, int* gz) {
+    float r = (float)(u16)ins->tools_actor.actor_class.world.angle.y * (2.0f * TRK_PI / 65536.0f);
+    int fx = (int)lroundf(sinf(r)), fz = (int)lroundf(cosf(r));
+    /* straight out first, then one unit to either side of that line */
+    static const int side[3] = { 0, 1, -1 };
+
+    for (int k = 0; k < 3; k++) {
+        int x = ux + 2 * fx + side[k] * (fz != 0 ? 1 : 0);
+        int z = uz + 2 * fz + side[k] * (fx != 0 ? 1 : 0);
+
+        if (pca_world_unit_walkable(x, z) && pca_nav_path_distance(x, z) >= 0) {
+            *gx = x;
+            *gz = z;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void scan_insects(GAME_PLAY* play, const PCAFrame* f) {
     ACTOR* c = Actor_info_name_search(&play->actor_info, mAc_PROFILE_INSECT, ACTOR_PART_CONTROL);
     aINS_CTRL_ACTOR* ctrl;
+    u32 netted;
 
     if (!c || c->ct_proc != NULL || c->mv_proc == NULL) {
         return;
     }
+    /* the bug in the net stays an actor until the catch text closes
+     * (ac_insect_move.c_inc:261-279 spares it the same way) */
+    netted = f->player != NULL ? mPlib_Get_item_net_catch_label() : 0;
     ctrl = (aINS_CTRL_ACTOR*)c;
     for (int i = 0; i < aINS_ACTOR_NUM; i++) {
         aINS_INSECT_ACTOR* ins = &ctrl->insect_actor[i];
         ACTOR* ia = &ins->tools_actor.actor_class;
-        char name[TRK_NAME];
+        char name[TRK_NAME], place[48];
         u16 item = ins->item;
-        int ux, uz;
+        int ux, uz, gx, gz;
+        TrkObj* o;
 
-        if (ins->exist_flag != TRUE) {
+        if (ins->exist_flag != TRUE || (netted != 0 && netted == (u32)(uintptr_t)ia)) {
             continue;
         }
         if (!g_pc_settings.access_spoilers &&
@@ -1800,7 +2124,24 @@ static void scan_insects(GAME_PLAY* play) {
         }
         ux = w2u(ia->world.position.x);
         uz = w2u(ia->world.position.z);
-        add_obj(TRK_KEY(TRK_K_BUG, ((u32)i << 8) | ((u32)ins->type & 0xFFu)), PCA_CAT_BUG, ux, uz, ux, uz, 1, name);
+        bug_place(ins, ux, uz, place, sizeof(place));
+        {
+            size_t n = strlen(name);
+            snprintf(name + n, sizeof(name) - n, "%s", place);
+        }
+        o = add_obj(TRK_KEY(TRK_K_BUG, ((u32)i << 8) | ((u32)ins->type & 0xFFu)), PCA_CAT_BUG, ux, uz, ux, uz, 1,
+                    name);
+        if (o != NULL && bug_on_tree(ins->type) && !ins->insect_flags.bit_1 && bug_tree_spot(ins, ux, uz, &gx, &gz)) {
+            /* End stops two units out on the catchable side, facing the
+             * trunk, not pressed into its nearest side */
+            o->gx = (s16)gx;
+            o->gz = (s16)gz;
+            o->adjacent = 0;
+            o->face = 1;
+            o->face_yaw = (u16)(s16)(int)(atan2f((ux * 40.0f + 20.0f) - (gx * 40.0f + 20.0f),
+                                                (uz * 40.0f + 20.0f) - (gz * 40.0f + 20.0f)) *
+                                         (32768.0f / TRK_PI));
+        }
     }
 }
 
@@ -2032,6 +2373,23 @@ static const u8 s_art_units[mMmd_ART_NUM][2] = {
     { 7, 1 },  { 1, 9 },  { 11, 5 }, { 9, 1 },  { 5, 9 },  { 3, 1 },  { 3, 9 },  { 1, 5 },
     { 3, 5 },  { 11, 9 }, { 11, 1 }, { 13, 5 }, { 13, 9 }, { 9, 5 },  { 5, 1 },
 };
+/* Fossil stands, same index as mMmd_FossilInfo: the unit A reads each at and
+ * the side it is read from (aMF_fossil_data_table, ac_museum_fossil.c:43-55,
+ * mRmTp_DIRECT_*): within 42.5 of that unit's centre, facing north for a
+ * south stand, east for a west one, west for an east one
+ * (mRmTp_CheckTalkAble, m_room_type.c:2167). The world module keeps the
+ * same table. */
+static const u8 s_fossil_talk[mMmd_FOSSIL_NUM][3] = {
+    { 6, 3, mRmTp_DIRECT_SOUTH },  { 2, 3, mRmTp_DIRECT_SOUTH },   { 4, 3, mRmTp_DIRECT_SOUTH },
+    { 9, 3, mRmTp_DIRECT_SOUTH },  { 13, 3, mRmTp_DIRECT_SOUTH },  { 11, 3, mRmTp_DIRECT_SOUTH },
+    { 6, 11, mRmTp_DIRECT_SOUTH }, { 2, 11, mRmTp_DIRECT_SOUTH },  { 4, 11, mRmTp_DIRECT_SOUTH },
+    { 10, 6, mRmTp_DIRECT_SOUTH }, { 13, 6, mRmTp_DIRECT_SOUTH },  { 11, 6, mRmTp_DIRECT_SOUTH },
+    { 6, 6, mRmTp_DIRECT_WEST },   { 6, 5, mRmTp_DIRECT_WEST },    { 6, 7, mRmTp_DIRECT_WEST },
+    { 9, 11, mRmTp_DIRECT_SOUTH }, { 11, 11, mRmTp_DIRECT_SOUTH }, { 13, 11, mRmTp_DIRECT_SOUTH },
+    { 3, 8, mRmTp_DIRECT_EAST },   { 3, 6, mRmTp_DIRECT_EAST },    { 6, 8, mRmTp_DIRECT_SOUTH },
+    { 7, 8, mRmTp_DIRECT_SOUTH },  { 8, 8, mRmTp_DIRECT_SOUTH },   { 9, 8, mRmTp_DIRECT_SOUTH },
+    { 10, 8, mRmTp_DIRECT_SOUTH },
+};
 /* kanban_pos of the aquarium (ac_museum_fish.c:654) and insect room (ac_museum_insect.c:734). */
 static const s16 s_fish_signs[5][2] = { { 260, 300 }, { 460, 300 }, { 260, 540 }, { 460, 540 }, { 500, 60 } };
 static const s16 s_insect_signs[6][2] = { { 140, 60 }, { 420, 60 }, { 220, 300 },
@@ -2137,6 +2495,36 @@ static void scan_museum(const PCAFrame* f) {
             break;
         case SCENE_MUSEUM_ROOM_INSECT:
             add_museum_signs(s_insect_signs, 6, "Insect display sign");
+            break;
+        case SCENE_MUSEUM_ROOM_FOSSIL:
+            /* walk onto the reading unit beside the talk unit, then push up
+             * to within the game's 42.5 and face the stand; named as the
+             * world names the stand ("T. rex skull", "Trilobite stand, empty") */
+            for (int i = 0; i < mMmd_FOSSIL_NUM; i++) {
+                static const u16 face_yaw[4] = { 0x8000, 0xC000, 0x0000, 0x4000 }; /* mRmTp_DIRECT_* */
+                int tx = s_fossil_talk[i][0], tz = s_fossil_talk[i][1], dir = s_fossil_talk[i][2] & 3;
+                int sx = tx + (dir == mRmTp_DIRECT_EAST ? 1 : dir == mRmTp_DIRECT_WEST ? -1 : 0);
+                int sz = tz + (dir == mRmTp_DIRECT_SOUTH ? 1 : dir == mRmTp_DIRECT_NORTH ? -1 : 0);
+                char fb[TRK_NAME];
+                TrkObj* o;
+
+                fb[0] = '\0';
+                pca_text_item_name(fb, sizeof(fb), (u16)(FTR_DINO_START + (i << 2)));
+                if (!fb[0]) {
+                    snprintf(fb, sizeof(fb), "Fossil %d", i + 1);
+                }
+                if (!mMmd_IS_DONATED(mMmd_FossilInfo(i))) {
+                    size_t n = strlen(fb);
+                    snprintf(fb + n, sizeof(fb) - n, " stand, empty");
+                }
+                museum_name(tx, tz, fb, name, sizeof(name));
+                o = add_obj(TRK_KEY(TRK_K_POI, 0x300u + (u32)i), PCA_CAT_SIGN, tx, tz, sx, sz, 0, name);
+                if (o) {
+                    /* rad 41: on-the-spot tests add up to 0.95, still inside 42.5 */
+                    ap_set_door(&o->ap, tx * 40.0f + 20.0f, tz * 40.0f + 20.0f, face_yaw[dir], 0x0C00, 41,
+                                TRK_APF_NEED_A | TRK_APF_READ);
+                }
+            }
             break;
         default:
             break;
@@ -2464,8 +2852,9 @@ static void scan(const PCAFrame* f) {
         scan_structure_actors(play, f);
         scan_poi_kinds(f);
         scan_npcs(play);
-        scan_insects(play);
+        scan_insects(play, f);
         scan_fish(play);
+        scan_water(f);
         scan_bg_actors(play);
         scan_balloon(play);
         scan_residents(f);
@@ -2670,12 +3059,35 @@ static void move_object(const PCAFrame* f, int dir) {
     tb_start(o->key, o->cat, f->ticks);
 }
 
-/* Resolves the selection for Home/End; announces a vanished object. */
+/* "Evening cicada" from "Evening cicada, on a tree, ...": the remembered
+ * name without its place or state, for "gone" lines. */
+static void plain_name(const char* name, char* out, int size) {
+    const char* cut = strstr(name, ", ");
+
+    snprintf(out, size, "%.*s", cut != NULL ? (int)(cut - name) : (int)strlen(name), name);
+}
+
+/* Resolves the selection for Home/End; announces a vanished object. When
+ * the chosen category has emptied (the last bug flew off), says so instead
+ * of switching category behind the player's back: prefix holds the line and
+ * NULL comes back. */
 static TrkObj* selection_for_use(const PCAFrame* f, char* prefix, int psize, int* idx_out) {
     int lost;
     TrkObj* o;
+    char was[TRK_NAME];
 
     prefix[0] = '\0';
+    if (cat_valid(s_sel_cat) && s_cat_count[s_sel_cat] <= 0 && s_sel_key[s_sel_cat] != 0) {
+        char cn[48];
+
+        snprintf(cn, sizeof(cn), "%s", cat_name(s_sel_cat));
+        if (cn[0] >= 'A' && cn[0] <= 'Z') {
+            cn[0] = (char)(cn[0] - 'A' + 'a');
+        }
+        plain_name(s_sel_name[s_sel_cat], was, sizeof(was));
+        snprintf(prefix, psize, "%s%sNo %s nearby", was, was[0] ? " gone. " : "", cn);
+        return NULL;
+    }
     if (!cat_valid(s_sel_cat) || s_cat_count[s_sel_cat] <= 0) {
         /* nothing chosen yet: take the nearest object of the first non-empty category */
         for (int r = 0; r < TRK_NUM_ORDER; r++) {
@@ -2690,9 +3102,19 @@ static TrkObj* selection_for_use(const PCAFrame* f, char* prefix, int psize, int
         return NULL;
     }
     if (lost && s_sel_name[s_sel_cat][0]) {
-        snprintf(prefix, psize, "%s gone. ", s_sel_name[s_sel_cat]);
+        plain_name(s_sel_name[s_sel_cat], was, sizeof(was));
+        snprintf(prefix, psize, "%s gone. ", was);
     }
     return set_sel(s_sel_cat, *idx_out);
+}
+
+/* No object for Home/End: the emptied category's line, else "No objects". */
+static void say_no_selection(const char* prefix) {
+    if (prefix[0]) {
+        pca_say(prefix, PCA_F_INTERRUPT | PCA_F_USER);
+    } else {
+        say_nothing();
+    }
 }
 
 static void read_selected(const PCAFrame* f) {
@@ -2701,7 +3123,7 @@ static void read_selected(const PCAFrame* f) {
     TrkObj* o = selection_for_use(f, prefix, sizeof(prefix), &idx);
 
     if (!o) {
-        say_nothing();
+        say_no_selection(prefix);
         return;
     }
     dist = obj_path_dist(o);
@@ -2882,10 +3304,19 @@ static int house_door_state(const PCAFrame* f, int idx, int* inside) {
     return type == mNPS_SCHED_IN_HOUSE ? TRK_DOOR_COMING : TRK_DOOR_OUT;
 }
 
+static Uint32 s_ap_hint_ticks = 0; /* when ap_hint last spoke (the facing reader leaves its own hint out) */
+static int s_ap_hinted = 0;
+
+int pca_tracker_hinted_since(Uint32 t) {
+    return s_ap_hinted && (Sint32)(s_ap_hint_ticks - t) >= 0;
+}
+
 /* The "Press Space" line once lined up (queued after nav's "Arrived"). */
 static void ap_hint(const TrkApproach* ap) {
     u16 fl = ap->flags;
 
+    s_ap_hint_ticks = g_pca.ticks;
+    s_ap_hinted = 1;
     if ((fl & TRK_APF_HOUSE) && ap->anm >= 1 && ap->anm <= ANIMAL_NUM_MAX &&
         ITEM_NAME_GET_TYPE(Save_Get(animals[ap->anm - 1]).id.npc_id) == NAME_TYPE_NPC) {
         int idx = ap->anm - 1, inside = 0, st;
@@ -3212,15 +3643,24 @@ static void say_cant_walk(const PCAFrame* f) {
 }
 
 /* who: the character's plain name when the target is a character (followed
- * if it moves or shows up), else NULL. oflags: the object's TRK_OF_*. */
+ * if it moves or shows up), else NULL. oflags: the object's TRK_OF_*.
+ * face_yaw >= 0: walk onto (gx, gz) and turn to that facing (adjacent unused). */
 static int start_walk(const PCAFrame* f, int gx, int gz, int adjacent, const char* label, u32 key, int cat,
-                      const TrkApproach* ap, const char* who, int oflags) {
+                      const TrkApproach* ap, const char* who, int oflags, int face_yaw) {
+    int ok;
+
     if (!f->player_free && !pca_nav_active()) {
         say_cant_walk(f);
         return 0;
     }
     ap_stop(0, "new walk");
-    if (!pca_nav_walk_to(gx, gz, adjacent, label)) {
+    if (face_yaw >= 0) {
+        ok = pca_nav_walk_to_facing(gx, gz, (s16)face_yaw, label);
+        adjacent = 0;
+    } else {
+        ok = pca_nav_walk_to(gx, gz, adjacent, label);
+    }
+    if (!ok) {
         pca_log("TRACK walk to %s (%d,%d) failed", label, gx, gz);
         return 0; /* nav already said why */
     }
@@ -3230,6 +3670,7 @@ static int start_walk(const PCAFrame* f, int gx, int gz, int adjacent, const cha
     s_walk_gx = gx;
     s_walk_gz = gz;
     s_walk_adj = adjacent;
+    s_walk_face = face_yaw >= 0;
     snprintf(s_walk_label, sizeof(s_walk_label), "%s", label ? label : "");
     if (ap) {
         s_walk_ap = *ap;
@@ -3276,13 +3717,228 @@ static int follow_replan(const PCAFrame* f, ACTOR* a, const char* why) {
     return 1;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Casting spot for a fish shadow                                            */
+/* ------------------------------------------------------------------------- */
+
+/* The cast lands 100 units ahead of the player (m_player_main_ready_rod.c_inc
+ * :69-77). A fish flees from a bobber splashing down within 22 units (17 for
+ * the two smallest sizes) and notices one within 40 to 60 units in front of
+ * its nose (ac_gyo_test.c:323-338); river fish face upstream. So End on a
+ * shadow walks to where a cast lands about 30 units in front of it. */
+#define TRK_CAST_REACH 100.0f
+#define TRK_CAST_AIM   30.0f
+#define TRK_CAST_FAR   36.0f
+#define TRK_CAST_RANGE 5      /* stand units searched around the shadow */
+
+static struct {
+    int valid;
+    u32 key;          /* the fish entry walked to */
+    int sx, sz;       /* stand unit */
+} s_fish_plan;
+
+/* The live fish of a tracker key (slot and size must still match), or NULL. */
+static aGYO_CTRL_ACTOR* fish_for_key(const PCAFrame* f, u32 key) {
+    GAME_PLAY* play = (GAME_PLAY*)f->play;
+    int slot = (int)((key & 0x0FFFFFFFu) >> 8);
+    aGYO_CTRL_ACTOR* fc;
+    ACTOR* c;
+
+    if ((key >> 28) != TRK_K_FISH || play == NULL || slot >= aGYO_MAX_GYOEI) {
+        return NULL;
+    }
+    c = Actor_info_name_search(&play->actor_info, mAc_PROFILE_GYOEI, ACTOR_PART_CONTROL);
+    if (c == NULL || c->ct_proc != NULL || c->mv_proc == NULL) {
+        return NULL;
+    }
+    fc = &((GYOEI_ACTOR*)c)->ctrl[slot];
+    if (fc->exist != TRUE || ((u32)fc->size_type & 0xFFu) != (key & 0xFFu)) {
+        return NULL;
+    }
+    return fc;
+}
+
+static float fish_scare_dist(const aGYO_CTRL_ACTOR* fc) {
+    return (fc->size_type == aGYO_SIZE_XXS || fc->size_type == aGYO_SIZE_XS) ? 17.0f : 22.0f;
+}
+
+/* Where the cast lands from world (px, pz) facing yaw. */
+static void cast_point(float px, float pz, s16 yaw, float* lx, float* lz) {
+    float r = (float)yaw * (2.0f * TRK_PI / 65536.0f);
+
+    *lx = px + TRK_CAST_REACH * sinf(r);
+    *lz = pz + TRK_CAST_REACH * cosf(r);
+}
+
+/* PCA_CAST_* for a cast from world (x, z), standing at height y, facing yaw:
+ * the mech module's copy of the game's water test and fish notice test, so
+ * the spot End picks and the cast lines heard there agree. */
+static int cast_check(float x, float y, float z, s16 yaw) {
+    int x0, z0, x1, z1;
+    float lx, lz;
+
+    cast_point(x, z, yaw, &lx, &lz);
+    /* the landing point and its 10-unit probes inside the field */
+    if (!pca_world_field_bounds(&x0, &z0, &x1, &z1) || lx < 10.0f || lz < 10.0f || w2u(lx + 10.0f) > x1 ||
+        w2u(lz + 10.0f) > z1) {
+        return PCA_CAST_DRY;
+    }
+    return pca_mech_cast_predict(x, y, z, yaw, NULL, 0);
+}
+
+/* A unit to stand on and one of the 8 facings from which the cast lands in
+ * the water about TRK_CAST_AIM in front of the fish's nose, reachable on foot,
+ * preferring a cast a shadow would notice (mech's test, per species), the
+ * fish facing the landing point, the aimed distance, then a short walk. 0
+ * when none (a fish far out at sea). */
+static int fish_plan_spot(const aGYO_CTRL_ACTOR* fc, int* sx, int* sz, u16* syaw) {
+    const ACTOR* fa = &fc->tools_class.actor_class;
+    float fx = fa->world.position.x, fz = fa->world.position.z;
+    float near_d = fish_scare_dist(fc) + 6.0f; /* the stop and the turn are a few units off */
+    float best = 1e9f;
+    int cux = w2u(fx), cuz = w2u(fz), found = 0;
+
+    for (int dz = -TRK_CAST_RANGE; dz <= TRK_CAST_RANGE; dz++) {
+        for (int dx = -TRK_CAST_RANGE; dx <= TRK_CAST_RANGE; dx++) {
+            int x = cux + dx, z = cuz + dz, walk;
+            xyz_t c;
+            float gy;
+
+            if (!pca_world_unit_walkable(x, z) || (walk = pca_nav_path_distance(x, z)) < 0) {
+                continue;
+            }
+            c.x = x * 40.0f + 20.0f;
+            c.y = 0.0f;
+            c.z = z * 40.0f + 20.0f;
+            gy = mCoBG_GetBgY_OnlyCenter_FromWpos2(c, 0.0f);
+            for (int k = 0; k < 8; k++) {
+                s16 yaw = (s16)(k * 0x2000);
+                float lx, lz, ddx, ddz, d, score;
+                s16 to_landing;
+                int nose, code;
+
+                cast_point(c.x, c.z, yaw, &lx, &lz);
+                ddx = lx - fx;
+                ddz = lz - fz;
+                d = sqrtf(ddx * ddx + ddz * ddz);
+                if (d < near_d || d > TRK_CAST_FAR) {
+                    continue;
+                }
+                /* off the fish's nose, in 256ths of a turn */
+                to_landing = (s16)(int)(atan2f(ddx, ddz) * (32768.0f / TRK_PI));
+                nose = abs((s16)(to_landing - fa->shape_info.rotation.y)) >> 8;
+                score = (float)nose * 2.0f + fabsf(d - TRK_CAST_AIM) + (float)walk * 0.5f;
+                if (score - 100.0f >= best) {
+                    continue; /* can't win even if noticed */
+                }
+                code = cast_check(c.x, gy, c.z, yaw);
+                if (code == PCA_CAST_SEEN) {
+                    score -= 100.0f; /* a shadow would notice it from here */
+                } else if (code == PCA_CAST_SCARE) {
+                    score += 100.0f; /* the splash scares another shadow */
+                } else if (code != PCA_CAST_WATER && code != PCA_CAST_UNSEEN) {
+                    continue; /* dry: the cast fails */
+                }
+                if (score >= best) {
+                    continue;
+                }
+                best = score;
+                *sx = x;
+                *sz = z;
+                *syaw = (u16)yaw;
+                found = 1;
+            }
+        }
+    }
+    return found;
+}
+
+/* After the walk to a fish: where the cast lands from here, against the live
+ * fish (it may have swum on). */
+static void fish_arrival(const PCAFrame* f) {
+    const PCKeybindings* kb = &g_pc_keybindings;
+    aGYO_CTRL_ACTOR* fc = fish_for_key(f, s_walk_key);
+    Private_c* pr = Common_Get(now_private);
+    int planned = s_fish_plan.valid && s_fish_plan.key == s_walk_key;
+    int rod = pr != NULL && (pr->equipment == ITM_ROD || pr->equipment == ITM_GOLDEN_ROD);
+    float lx, lz, dx, dz, d;
+    char act[96];
+    int code;
+
+    s_fish_plan.valid = 0;
+    if (planned && (f->ux != s_fish_plan.sx || f->uz != s_fish_plan.sz)) {
+        return; /* stopped on the way */
+    }
+    if (fc == NULL) {
+        pca_say("The fish swam away", 0);
+        return;
+    }
+    cast_point(f->px, f->pz, f->yaw, &lx, &lz);
+    dx = lx - fc->tools_class.actor_class.world.position.x;
+    dz = lz - fc->tools_class.actor_class.world.position.z;
+    d = sqrtf(dx * dx + dz * dz);
+    if (!planned && d > 3.0f * TRK_CAST_REACH) {
+        return; /* stopped far from it */
+    }
+    if (rod) {
+        snprintf(act, sizeof(act), "Press %s to cast", bind_name(kb->a));
+    } else {
+        snprintf(act, sizeof(act), "Equip the fishing rod, then press %s to cast", bind_name(kb->a));
+    }
+    code = cast_check(f->px, f->py, f->pz, f->yaw);
+    pca_log("TRACK fish arrival: landing %d from the fish, planned=%d cast=%d", (int)d, planned, code);
+    if (code == PCA_CAST_DRY || code == PCA_CAST_NONE) {
+        pca_say(planned ? "The cast would miss the water now. Press End again" : "No water where the cast would land",
+                0);
+    } else if (d < fish_scare_dist(fc) + 2.0f || code == PCA_CAST_SCARE) {
+        pca_say("Too close to cast: the bobber would land on the fish. Step back one tile", 0);
+    } else if (d > 45.0f) {
+        pca_say(planned ? "The fish moved. Press End again for a new spot"
+                        : "The fish is out of casting range from here",
+                0);
+    } else if (pca_verbosity() >= 1) {
+        pca_sayf(0, "Facing %s. %s", yaw_compass((u16)f->yaw), act);
+    } else {
+        pca_say(act, 0);
+    }
+}
+
+/* After a walk to a bug: it may have flown off on the way. Returns 1 when
+ * that was said (in place of nav's "Arrived"). */
+static int bug_arrival(const PCAFrame* f) {
+    GAME_PLAY* play = (GAME_PLAY*)f->play;
+    u32 v = s_walk_key & 0x0FFFFFFFu;
+    int slot = (int)(v >> 8);
+    char nm[TRK_NAME];
+    ACTOR* c;
+
+    if (play == NULL || (v & 0x30000u) != 0 || slot >= aINS_ACTOR_NUM) {
+        return 0; /* ants and cockroaches (BG actors) are not tracked this way */
+    }
+    c = Actor_info_name_search(&play->actor_info, mAc_PROFILE_INSECT, ACTOR_PART_CONTROL);
+    if (c != NULL && c->ct_proc == NULL && c->mv_proc != NULL) {
+        aINS_INSECT_ACTOR* ins = &((aINS_CTRL_ACTOR*)c)->insect_actor[slot];
+        if (ins->exist_flag == TRUE && ((u32)ins->type & 0xFFu) == (v & 0xFFu) && !ins->insect_flags.bit_1) {
+            if (s_walk_face && pca_verbosity() >= 1) {
+                /* two units out from a tree bug: the way to catch it from here */
+                pca_sayf(0, "Hold %s, creep in, then release", bind_name(g_pc_keybindings.a));
+            }
+            return 0;
+        }
+    }
+    plain_name(s_walk_label, nm, sizeof(nm));
+    pca_sayf(PCA_F_INTERRUPT, "%s flew away", nm[0] ? nm : "The bug");
+    pca_log("TRACK arrive: bug %08X gone", (unsigned)s_walk_key);
+    return 1;
+}
+
 static void go_selected(const PCAFrame* f) {
     char prefix[96];
     int idx;
     TrkObj* o = selection_for_use(f, prefix, sizeof(prefix), &idx);
 
     if (!o) {
-        say_nothing();
+        say_no_selection(prefix);
         return;
     }
     if ((s_walking && s_walk_key == o->key && pca_nav_active()) || s_ap.active) {
@@ -3298,6 +3954,25 @@ static void go_selected(const PCAFrame* f) {
     }
     if (prefix[0]) {
         pca_say(prefix, PCA_F_INTERRUPT | PCA_F_USER);
+    }
+    if (o->cat == PCA_CAT_FISH) {
+        /* a shadow far out in the water is still in reach of a cast */
+        aGYO_CTRL_ACTOR* fc = fish_for_key(f, o->key);
+        int sx, sz;
+        u16 yaw;
+
+        s_fish_plan.valid = 0;
+        if (fc != NULL && fish_plan_spot(fc, &sx, &sz, &yaw)) {
+            pca_log("TRACK casting spot for %s: (%d,%d) facing %04X", o->name, sx, sz, (unsigned)yaw);
+            if (start_walk(f, sx, sz, 0, "casting spot", o->key, o->cat, NULL, NULL, o->oflags, yaw)) {
+                s_fish_plan.valid = 1;
+                s_fish_plan.key = o->key;
+                s_fish_plan.sx = sx;
+                s_fish_plan.sz = sz;
+            }
+            return;
+        }
+        pca_log("TRACK no casting spot for %s: walking next to it", o->name);
     }
     if (o->dist == -1) {
         pc_access_cue(PC_ACCESS_CUE_FAIL, 0.0f);
@@ -3333,10 +4008,18 @@ static void go_selected(const PCAFrame* f) {
             snprintf(label, sizeof(label), "%s's last known spot", who);
             lab = label;
         }
-        start_walk(f, o->gx, o->gz, o->adjacent, lab, o->key, o->cat, &o->ap, who, o->oflags);
+        start_walk(f, o->gx, o->gz, o->adjacent, lab, o->key, o->cat, &o->ap, who, o->oflags, -1);
         return;
     }
-    start_walk(f, o->gx, o->gz, o->adjacent, o->name, o->key, o->cat, &o->ap, NULL, o->oflags);
+    if (o->cat == PCA_CAT_BUG) {
+        char nm[TRK_NAME];
+        plain_name(o->name, nm, sizeof(nm)); /* "Walking to Evening cicada", not its place too */
+        start_walk(f, o->gx, o->gz, o->adjacent, nm, o->key, o->cat, &o->ap, NULL, o->oflags,
+                   o->face ? (int)o->face_yaw : -1);
+        return;
+    }
+    start_walk(f, o->gx, o->gz, o->adjacent, o->name, o->key, o->cat, &o->ap, NULL, o->oflags,
+               o->face ? (int)o->face_yaw : -1);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3441,7 +4124,8 @@ static void marker_pending_update(const PCAFrame* f) {
         return;
     }
     snprintf(label, sizeof(label), "Marker %d", slot + 1);
-    start_walk(f, s_marks[idx].ux, s_marks[idx].uz, 0, label, TRK_KEY(TRK_K_MARK, slot), PCA_CAT_MARK, NULL, NULL, 0);
+    start_walk(f, s_marks[idx].ux, s_marks[idx].uz, 0, label, TRK_KEY(TRK_K_MARK, slot), PCA_CAT_MARK, NULL, NULL, 0,
+               -1);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3588,6 +4272,14 @@ static void walk_update(const PCAFrame* f) {
     }
     if (s_tb_key == s_walk_key) {
         s_tb_key = 0; /* arrived or stopped: nav gives its own cue */
+    }
+    if ((s_walk_key >> 28) == TRK_K_FISH) {
+        fish_arrival(f); /* where the cast lands from here */
+        return;
+    }
+    if ((s_walk_key >> 28) == TRK_K_BUG) {
+        bug_arrival(f); /* flew off on the way? */
+        return;
     }
     if (s_walk_ap.mode == TRK_AP_NONE) {
         return;
@@ -3748,6 +4440,8 @@ static void reset_scene_state(void) {
     s_radar_next = 0;
     s_mark_pending = -1;
     s_place.valid = 0;
+    s_water.valid = 0;
+    s_fish_plan.valid = 0;
 }
 
 /* Free roam in a play scene with nothing on top (where Backspace and F1 are
@@ -3816,6 +4510,10 @@ void pca_tracker_init(void) {
 
 void pca_tracker_invalidate(void) {
     s_dirty = 1;
+}
+
+int pca_tracker_lining_up(void) {
+    return s_ap.active || (s_walking && s_walk_ap.mode != TRK_AP_NONE && !pca_nav_active());
 }
 
 void pca_tracker_update(const PCAFrame* f) {

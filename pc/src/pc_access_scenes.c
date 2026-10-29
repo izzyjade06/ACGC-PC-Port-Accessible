@@ -30,6 +30,10 @@
 #include "m_npc.h"
 #include "m_soncho.h"
 #include "m_house.h"
+#include "m_field_info.h"
+#include "m_field_make.h"
+#include "m_collision_bg.h"
+#include "ac_my_room.h"
 #include "ac_animal_logo.h"
 #include "ac_intro_demo.h"
 #include "ac_structure.h"
@@ -1662,10 +1666,36 @@ static int pocket_plants(void) {
     return n;
 }
 
+/* Facing furniture where mech's F1 explains it (pc_access_mech.c ftr_help):
+ * player free, layer-0 furniture on the unit in front, in a room that is not
+ * a shop (room_info.shop_flag) or the museum. */
+static int ftr_help_context(const PCAFrame* f) {
+    aMR_Clip_c* clip = aMR_CLIP;
+    MY_ROOM_ACTOR* mr;
+    mActor_name_t it = RSV_NO;
+    int id = 0;
+    int fux = f->ux + s_st_dx[f->dir4 & 3];
+    int fuz = f->uz + s_st_dz[f->dir4 & 3];
+
+    if (!f->player_free || mSc_IS_SCENE_MUSEUM_ROOM(f->scene) || clip == NULL ||
+        clip->unitNum2ftrItemNoftrId_proc == NULL || clip->my_room_actor_p == NULL ||
+        clip->my_room_actor_p != find_actor(f, mAc_PROFILE_MY_ROOM, ACTOR_PART_BG)) {
+        return 0;
+    }
+    mr = (MY_ROOM_ACTOR*)clip->my_room_actor_p;
+    /* the clip proc masks with & 15, so out-of-room units would wrap */
+    if (mr->room_info.shop_flag || fux < 0 || fuz < 0 || fux >= UT_X_NUM || fuz >= UT_Z_NUM ||
+        mFI_BkNum2UtFGTop_layer(0, 0, mCoBG_LAYER0) == NULL) {
+        return 0;
+    }
+    return clip->unitNum2ftrItemNoftrId_proc(&it, &id, fux, fuz, mCoBG_LAYER0) && ITEM_IS_FTR(it);
+}
+
 /* States the mech module explains on F1 (pc_access_mech.c mech_help): tool
  * actions, pitfalls, snowballs, holding / sitting on / lying in furniture,
- * and outdoors any equipped rod, net, shovel or axe. Those answers are more
- * specific than the scene's goal, which O (favours) still reads. */
+ * facing usable furniture, and outdoors any equipped rod, net, shovel or
+ * axe. Those answers are more specific than the scene's goal, which O
+ * (favours) still reads. */
 static int mech_context(const PCAFrame* f) {
     Private_c* pr = Common_Get(now_private);
     int idx = f->main_index;
@@ -1679,7 +1709,7 @@ static int mech_context(const PCAFrame* f) {
         return 1;
     }
     if (f->indoors) {
-        return 0; /* mech gives tool help outdoors only */
+        return ftr_help_context(f); /* mech gives tool help outdoors only */
     }
     return e == ITM_ROD || e == ITM_GOLDEN_ROD || e == ITM_NET || e == ITM_GOLDEN_NET || e == ITM_SHOVEL ||
            e == ITM_GOLDEN_SHOVEL || e == ITM_AXE || (e >= ITM_AXE_USE_1 && e <= ITM_AXE_USE_7) ||
@@ -1809,8 +1839,9 @@ static int intro_help(const PCAFrame* f, int tap) {
     char buf[PC_ACCESS_SPEECH_MAX];
     int action;
 
-    if (tap >= 2 || !mEv_CheckFirstIntro() || f->msg_open || pca_nav_active() || mech_context(f)) {
-        return 0; /* tracker / core keys, conversation help, nav's walking or mech's furniture help */
+    if (tap >= 2 || !mEv_CheckFirstIntro() || f->msg_open || pca_nav_active() ||
+        (mech_context(f) && !ftr_help_context(f))) {
+        return 0; /* tracker / core keys, conversation help, nav's walking or mech's tool / holding help */
     }
     if (f->indoors && f->player != NULL) {
         /* Looking inside one of the four houses (the intro actor, if any,
@@ -2036,6 +2067,34 @@ static int scenes_help(const PCAFrame* f, int tap) {
         return 1;
     }
 
+    /* the museum: how donating and the exhibits work (the job, if any, is
+     * still named so O is not the only way to hear it) */
+    if (tap == 1 && mSc_IS_SCENE_MUSEUM_ROOM(f->scene) && !f->msg_open && f->player != NULL && !mech_context(f) &&
+        !pca_nav_active()) {
+        const char* a = key_name(g_pc_keybindings.a);
+        int n;
+
+        if (f->scene == SCENE_MUSEUM_ENTRANCE) {
+            n = snprintf(buf, sizeof(buf), "Museum entrance hall. Blathers stands at the counter: the tracker's %s "
+                         "category finds him. Face him and press %s to donate fish, bugs, fossils and paintings, or "
+                         "to have a fossil identified. The four exhibit rooms are under %s. M says museum progress.",
+                         pca_category_name(PCA_CAT_SPECIAL_NPC), a, pca_category_name(PCA_CAT_DOOR));
+        } else {
+            n = snprintf(buf, sizeof(buf), "%s. The tracker's %s category lists the exhibits and empty spots; End "
+                         "walks to one, then press %s to read it. Donations go through Blathers in the entrance "
+                         "hall. M says museum progress.", pca_scene_name(f->scene),
+                         pca_category_name(PCA_CAT_SIGN), a);
+        }
+        if (n > 0 && n < (int)sizeof(buf) && mEv_CheckFirstJob() && !mEv_CheckFirstIntro()) {
+            n += snprintf(buf + n, sizeof(buf) - n, " Your part-time job goes on outside; O says the current step.");
+        }
+        if (n > 0 && n < (int)sizeof(buf) - 32) {
+            strcat(buf, " Press F1 twice for more keys.");
+        }
+        pca_say(buf, HELP_FLAGS);
+        return 1;
+    }
+
     /* part-time job (after the house is chosen); nav and mech help come
      * first while walking, using or holding a tool, or on furniture */
     if (tap == 1 && !f->msg_open && f->player != NULL && !mech_context(f) && !pca_nav_active() &&
@@ -2184,6 +2243,41 @@ static int scenes_world_action(int action, const PCAFrame* f) {
     }
 }
 
+/* While an NES game runs the town is not loaded: status and reading keys
+ * get one plain answer instead of silence or "Not available yet". */
+static int nes_action(int action, const PCAFrame* f) {
+    const char* game;
+
+    if (f->game_class != PCA_GAME_FAMICOM && !f->nes_active) {
+        return 0;
+    }
+    switch (action) {
+        case PCA_ACT_READ_CONTEXT:
+        case PCA_ACT_TIME:
+        case PCA_ACT_MONEY:
+        case PCA_ACT_LOCATION:
+        case PCA_ACT_COORDS:
+        case PCA_ACT_HELD:
+        case PCA_ACT_POCKETS:
+        case PCA_ACT_VILLAGERS:
+        case PCA_ACT_EVENTS:
+        case PCA_ACT_MAIL:
+        case PCA_ACT_MUSEUM:
+        case PCA_ACT_QUESTS:
+        case PCA_ACT_READ_FACING:
+        case PCA_ACT_READ_STANDING:
+        case PCA_ACT_SCAN_NEARBY:
+            break;
+        default:
+            return 0;
+    }
+    game = nes_name();
+    pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "Playing %s on the NES; town keys work again once you quit. To quit, "
+             "press %s, %s and %s together, with no other keys held.", game ? game : "an NES game",
+             key_name(g_pc_keybindings.l), key_name(g_pc_keybindings.r), key_name(g_pc_keybindings.z));
+    return 1;
+}
+
 int pca_scenes_action(int action, const PCAFrame* f) {
 #ifdef PC_ENHANCEMENTS
     ANIMAL_LOGO_ACTOR* logo;
@@ -2191,6 +2285,9 @@ int pca_scenes_action(int action, const PCAFrame* f) {
 #endif
 
     if (scenes_world_action(action, f)) {
+        return 1;
+    }
+    if (nes_action(action, f)) {
         return 1;
     }
 #ifdef PC_ENHANCEMENTS

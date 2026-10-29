@@ -18,6 +18,7 @@
  */
 #include "pc_access_internal.h"
 
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -74,6 +75,9 @@ typedef struct {
 /* "Can't" remarks repeat at most this often while a refused key is held
  * (menu auto-repeat fires every 3 frames). */
 #define M2_CANT_FRAMES 60
+/* After "Town tune saved." etc. the parent stays silent this long while it
+ * closes (it normally goes within a frame or two). */
+#define M2_EE_RESULT_MS 1500
 
 /* Keyboard names of the game buttons (default keybindings, as in the core's
  * help). Directions are spoken as left / right / up / down; the menu cursor
@@ -1679,7 +1683,23 @@ static const char* const s_design_mode_names[mDE_MODE_NUM] = { "Canvas", "Palett
 static struct {
     int mode, x, y, pix, colour, row, var, act, grid, pal_cur, pal_no, shape;
     const char* tool; /* design_active_tool() last frame (static string) */
+    u8 tex[mNW_DESIGN_TEX_SIZE]; /* work texture last frame (tex_ok) */
+    int tex_ok, undo_flag, undone, edits;
 } s_de;
+
+/* Pixels of the pattern that differ from last frame's snapshot. */
+static int design_changed(const mDE_Ovl_c* d) {
+    int n = 0;
+
+    if (!s_de.tex_ok) {
+        return 0;
+    }
+    for (int i = 0; i < mNW_DESIGN_TEX_SIZE; i++) {
+        u8 x = d->work_texture.data[i] ^ s_de.tex[i];
+        n += ((x & 0xF0) != 0) + ((x & 0x0F) != 0);
+    }
+    return n;
+}
 
 static void design_mode_state(const mDE_Ovl_c* d, char* out, int size) {
     char col[48];
@@ -1720,8 +1740,8 @@ static void design_summary(const mDE_Ovl_c* d, char* out, int size) {
 
 static int d_design(Submenu_Overlay_c* ov, M2Out* o, int fl) {
     mDE_Ovl_c* d = ov->design_ovl;
-    char state[160], col[48], sum[200], name[48];
-    int pix, mode;
+    char state[160], col[48], sum[200], name[48], edit[96];
+    int pix, mode, changed, undone = s_de.undone, edits = s_de.edits;
 
     if (!d) {
         return 0;
@@ -1730,10 +1750,47 @@ static int d_design(Submenu_Overlay_c* ov, M2Out* o, int fl) {
     pix = design_pixel(d, d->cursor_x, d->cursor_y);
     design_mode_state(d, state, sizeof(state));
     design_summary(d, sum, sizeof(sum));
+
+    /* stamps, fills, shapes and undo change many pixels, often not the one
+     * under the cursor: say how many (mDE_undo flips _6DA on every undo) */
+    changed = design_changed(d);
+    edit[0] = '\0';
+    if (mode == mDE_MODE_MAIN && s_de.tex_ok && !(fl & M2_OPEN)) {
+        int act = d->main_mode_act;
+        /* fresh presses only: held A repeats the menu trigger every 3 frames
+         * (mSM_make_trigger_data), the editor acts on chkTrigger once */
+        u32 trig = ov->menu_control.repeat_timer > 3 ? menu_trigger(ov) : 0;
+        /* a tool switch also clears _6DA (mDE_main_mode_setup_action) */
+        int undo_press = (trig & BUTTON_Y) || ((trig & BUTTON_A) && act == mDE_MAIN_MODE_UNDO);
+        if (d->_6DA != s_de.undo_flag && (changed > 0 || undo_press)) {
+            if (changed > 0) {
+                undone = !undone;
+                snprintf(edit, sizeof(edit), "%s, %d pixel%s. ", undone ? "Undone" : "Redone", changed,
+                         changed == 1 ? "" : "s");
+            } else {
+                snprintf(edit, sizeof(edit), "Nothing to undo. ");
+            }
+        } else if ((trig & BUTTON_A) && (act == mDE_MAIN_MODE_NURI || act == mDE_MAIN_MODE_MARK)) {
+            undone = 0;
+            if (changed > 0) {
+                snprintf(edit, sizeof(edit), "%s, %d pixel%s changed. ", design_active_tool(d), changed,
+                         changed == 1 ? "" : "s");
+                edit[0] = (char)toupper((unsigned char)edit[0]);
+            } else {
+                snprintf(edit, sizeof(edit), "No change. ");
+            }
+        } else if (changed > 0) {
+            undone = 0; /* a pen stroke or a shape */
+        }
+        if (edit[0]) {
+            edits++;
+        }
+    }
+
     switch (mode) {
         case mDE_MODE_MAIN:
-            snprintf(o->key, sizeof(o->key), "m2/de/0/%d/%d/%d/%d/%d/%d/%d/%d/%d", d->cursor_x, d->cursor_y, pix,
-                     d->_6A4, d->_69F, d->_69E, d->main_mode_act, d->_69D, d->_69A);
+            snprintf(o->key, sizeof(o->key), "m2/de/0/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d", d->cursor_x, d->cursor_y, pix,
+                     d->_6A4, d->_69F, d->_69E, d->main_mode_act, d->_69D, d->_69A, edits);
             break;
         case mDE_MODE_PALLET:
             snprintf(o->key, sizeof(o->key), "m2/de/1/%d/%d", d->_6A5, d->palette_no);
@@ -1777,9 +1834,15 @@ static int d_design(Submenu_Overlay_c* ov, M2Out* o, int fl) {
         } else if (!d->_69A && s_de.shape) {
             /* A draws the shape; B, a tool switch or a mode change only
              * drops the start point (mDE_main_waku_move, setup_action) */
-            cat(o->say, sizeof(o->say), "%s",
-                (menu_trigger(ov) & BUTTON_A) ? "Drawn. " : "Start point dropped. ");
+            if (!(menu_trigger(ov) & BUTTON_A)) {
+                cat(o->say, sizeof(o->say), "Start point dropped. ");
+            } else if (changed > 0) {
+                snprintf(edit, sizeof(edit), "Drawn, %d pixel%s changed. ", changed, changed == 1 ? "" : "s");
+            } else {
+                snprintf(edit, sizeof(edit), "Drawn, no change. ");
+            }
         }
+        cat(o->say, sizeof(o->say), "%s", edit);
         if (d->_69F != s_de.row || d->_69E != s_de.var || d->main_mode_act != s_de.act) {
             cat(o->say, sizeof(o->say), "%s. ", design_tool_name(d->_69F, d->_69E));
         }
@@ -1796,7 +1859,7 @@ static int d_design(Submenu_Overlay_c* ov, M2Out* o, int fl) {
                 int w = d->cursor_x - d->_678, h = d->cursor_y - d->_67C;
                 cat(o->say, sizeof(o->say), ", size %d by %d", (w < 0 ? -w : w) + 1, (h < 0 ? -h : h) + 1);
             }
-        } else if (pix != s_de.pix) {
+        } else if (pix != s_de.pix && !edit[0]) {
             design_colour(d, pix, col, sizeof(col));
             cat(o->say, sizeof(o->say), "%s", col);
         }
@@ -1828,6 +1891,11 @@ static int d_design(Submenu_Overlay_c* ov, M2Out* o, int fl) {
         s_de.pal_no = d->palette_no;
         s_de.shape = d->_69A;
         s_de.tool = design_active_tool(d);
+        memcpy(s_de.tex, d->work_texture.data, sizeof(s_de.tex));
+        s_de.tex_ok = 1;
+        s_de.undo_flag = d->_6DA;
+        s_de.undone = undone;
+        s_de.edits = edits;
     }
     return 1;
 }
@@ -2102,6 +2170,20 @@ static void tag_folder_name(Submenu_Overlay_c* ov, int type, char* out, int size
     }
 }
 
+/* "Folder 1" for a default name ("folder 1"), "Folder Gifts" otherwise;
+ * "" without a folder. */
+static void tag_folder_phrase(const char* folder, char* out, int size) {
+    out[0] = '\0';
+    if (!folder[0]) {
+        return;
+    }
+    if (strncmp(folder, "folder", 6) == 0 || strncmp(folder, "Folder", 6) == 0) {
+        snprintf(out, (size_t)size, "F%s", folder + 1);
+    } else {
+        snprintf(out, (size_t)size, "Folder %s", folder);
+    }
+}
+
 static int tag_hand_holding(Submenu_Overlay_c* ov) {
     mHD_Ovl_c* h = ov->hand_ovl;
 
@@ -2258,7 +2340,7 @@ static const char* tag_overlay_title(Submenu_Overlay_c* ov, int type) {
 static int d_tagged(Submenu_Overlay_c* ov, int type, M2Out* o, int fl) {
     mTG_Ovl_c* tg = ov->tag_ovl;
     mSM_MenuInfo_c* mi = &ov->menu_info[type];
-    char slot[256], folder[48], opt[64], list[256], content[200], held[200];
+    char slot[256], folder[48], fphrase[64], opt[64], list[256], content[200], held[200];
     int level, sel, ret, folder_no = -1, hold, busy = 0;
     u32 sig;
 
@@ -2287,6 +2369,7 @@ static int d_tagged(Submenu_Overlay_c* ov, int type, M2Out* o, int fl) {
         level = ret < 0 ? 0 : ret;
     }
     tag_folder_name(ov, type, folder, sizeof(folder), &folder_no);
+    tag_folder_phrase(folder, fphrase, sizeof(fphrase));
     hold = tag_hand_holding(ov);
     sig = hold ? tag_hand_sig(ov) : 0;
 
@@ -2310,8 +2393,8 @@ static int d_tagged(Submenu_Overlay_c* ov, int type, M2Out* o, int fl) {
                  tg->tags[0].tag_col, tg->tags[0].tag_row, hold, (unsigned)sig, slot);
         o->say[0] = '\0';
         if (!(fl & M2_OPEN)) {
-            if (folder_no != s_tg.folder && folder[0]) {
-                cat(o->say, sizeof(o->say), "Folder %s. ", folder);
+            if (folder_no != s_tg.folder && fphrase[0]) {
+                cat(o->say, sizeof(o->say), "%s. ", fphrase);
             }
             /* a grab (L, or Grab in the popup) takes what was in the slot the
              * cursor showed; a swap keeps holding but changes the thing */
@@ -2341,8 +2424,8 @@ static int d_tagged(Submenu_Overlay_c* ov, int type, M2Out* o, int fl) {
     }
     if (fl & M2_OPEN) {
         char intro[M2_SAY];
-        snprintf(intro, sizeof(intro), "%s.%s%s%s %s", tag_overlay_title(ov, type), folder[0] ? " Folder " : "",
-                 folder, folder[0] ? "." : "", o->say);
+        snprintf(intro, sizeof(intro), "%s.%s%s%s %s", tag_overlay_title(ov, type), fphrase[0] ? " " : "", fphrase,
+                 fphrase[0] ? "." : "", o->say);
         snprintf(o->say, sizeof(o->say), "%s", intro);
     }
     {
@@ -2354,7 +2437,7 @@ static int d_tagged(Submenu_Overlay_c* ov, int type, M2Out* o, int fl) {
         snprintf(o->ctx, sizeof(o->ctx),
                  "%s.%s%s%s %s.%s " K_MOVE " move, " K_A " opens the options for the selected slot, " K_L " grabs or "
                  "puts down, X marks, %s" K_B " or " K_START " finishes and asks to save.",
-                 tag_overlay_title(ov, type), folder[0] ? " Folder " : "", folder, folder[0] ? "." : "", slot,
+                 tag_overlay_title(ov, type), fphrase[0] ? " " : "", fphrase, fphrase[0] ? "." : "", slot,
                  holdtxt, type == mSM_OVL_GBA ? "" : K_R " opens the next folder, ");
     }
     if (!(fl & M2_PEEK)) {
@@ -2494,6 +2577,8 @@ static u32 s_prev_stack = 0;            /* overlay types in the stack last frame
 static int s_prev_type = mSM_OVL_NONE;  /* focused overlay last frame (any module) */
 static int s_ee_parent = mSM_OVL_NONE;  /* "Is this OK?" parent and answer, captured while it closes */
 static int s_ee_result = -1;
+static int s_ee_closing = mSM_OVL_NONE; /* parent closing after Yes / Throw it out: its result is the last word */
+static Uint32 s_ee_closing_ticks = 0;
 static int s_root = mSM_OVL_NONE;       /* bottom of the overlay stack while a submenu is open */
 static int s_last_result = 0;           /* menu2's last speech was a result / outcome message */
 static int s_help_registered = 0;       /* menu2_help handed to core once */
@@ -2591,9 +2676,12 @@ static void ee_outcome(void) {
     }
     pca_log("menu2: %s answer %d", ovl_name(parent), result);
     if (text) {
-        pca_say_checked(PCA_CH_MENU, text, NULL, PCA_F_INTERRUPT | PCA_F_FORCE);
+        /* USER: the facing read that follows the close must not cut it off */
+        pca_say_checked(PCA_CH_MENU, text, NULL, PCA_F_INTERRUPT | PCA_F_FORCE | PCA_F_USER);
         pca_set_context_text(text);
         s_last_result = 1;
+        s_ee_closing = parent;
+        s_ee_closing_ticks = g_pca.ticks;
     }
 }
 
@@ -2867,6 +2955,7 @@ void pca_menu2_init(void) {
     s_prev_type = mSM_OVL_NONE;
     s_ee_parent = mSM_OVL_NONE;
     s_ee_result = -1;
+    s_ee_closing = mSM_OVL_NONE;
     s_root = mSM_OVL_NONE;
     s_last_result = 0;
     for (int t = mSM_OVL_NONE + 1; t < mSM_OVL_NUM; t++) {
@@ -2901,6 +2990,7 @@ static void on_submenu_gone(const PCAFrame* f) {
     s_prev_type = mSM_OVL_NONE;
     s_root = mSM_OVL_NONE;
     s_last_result = 0;
+    s_ee_closing = mSM_OVL_NONE;
 }
 
 void pca_menu2_update(const PCAFrame* f) {
@@ -2973,6 +3063,7 @@ void pca_menu2_update(const PCAFrame* f) {
     }
     if (opening) {
         pca_log("menu2: open %s", ovl_name(type));
+        s_ee_closing = mSM_OVL_NONE;
         if (s_out.say[0]) {
             pca_say_checked(PCA_CH_MENU, s_out.say, s_out.key[0] ? s_out.key : NULL,
                             (after_ee ? 0 : PCA_F_INTERRUPT) | PCA_F_FORCE);
@@ -2981,9 +3072,19 @@ void pca_menu2_update(const PCAFrame* f) {
         if (s_out.ctx[0]) {
             pca_set_context_text(s_out.ctx);
         }
+    } else if (type == s_ee_closing && (closing || f->ticks - s_ee_closing_ticks < M2_EE_RESULT_MS)) {
+        /* back on the parent for the frames before it closes: no cursor
+         * re-read, and s_last_result stays set so no "Closed" follows */
+        if (type != s_focus) {
+            pca_log("menu2: back to %s (closing after its result)", ovl_name(type));
+        }
     } else {
         if (type != s_focus) {
             pca_log("menu2: back to %s", ovl_name(type));
+        }
+        if (type == s_ee_closing) {
+            s_ee_closing = mSM_OVL_NONE; /* it stayed open after all */
+            after_ee = 1;               /* queue behind the result */
         }
         /* closing overlays only speak their result message, so the answer of
          * "Is this OK?" (spoken by ee_outcome) is not cut off */
@@ -3037,6 +3138,31 @@ int pca_menu2_action(int action, const PCAFrame* f) {
             return 1;
         }
         return 0;
+    }
+    /* End / Ctrl+Return: the tracker would say B closes the menu, but in
+     * these editors B steps back a note or field, or picks a colour */
+    if (action == PCA_ACT_TRACK_GO || action == PCA_ACT_CURSOR_GO) {
+        const char* why = NULL;
+        switch (type) {
+            case mSM_OVL_MSCORE:
+                why = "Can't walk now: the town tune editor is open. " K_START " finishes and asks to save, " K_R
+                      " leaves without saving. F1 lists its keys.";
+                break;
+            case mSM_OVL_DESIGN:
+                why = "Can't walk now: the pattern editor is open. " K_START " finishes and asks to save. F1 lists "
+                      "its keys.";
+                break;
+            case mSM_OVL_BIRTHDAY:
+                why = "Can't walk now: set your birthday first. " K_START " confirms. F1 lists its keys.";
+                break;
+            default:
+                break;
+        }
+        if (why) {
+            pca_say(why, PCA_F_INTERRUPT | PCA_F_USER);
+            pca_log("menu2: can't walk in %s", ovl_name(type));
+            return 1;
+        }
     }
 
     switch (type) {

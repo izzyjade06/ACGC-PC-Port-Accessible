@@ -1338,12 +1338,30 @@ void pca_info_init(void) {
     memset(&s_base, 0, sizeof(s_base));
 }
 
+/* X opens the town map only once Tom Nook has handed it over during the
+ * part-time job (mSM_CHECK_OPEN_MAP needs map_flag); before that the press
+ * does nothing at all, so say why. */
+static void update_map_key(const PCAFrame* f) {
+    /* the game's own press edges (keyboard, pad and test scripts alike) */
+    if (f->game == NULL || !(f->game->pads[0].on.button & BUTTON_X) || !f->player_free || f->menu_open ||
+        f->msg_open || Common_Get(map_flag) || mEv_CheckFirstIntro() || Save_Get(scene_no) == SCENE_COTTAGE_MY ||
+        Save_Get(scene_no) == SCENE_COTTAGE_NPC) {
+        return;
+    }
+    pca_sayf(INFO_ANSWER, "No town map yet; Tom Nook gives you one during your part-time job. Until then, the "
+             "Town map board shows the town: it is in the tracker's %s.", pca_category_name(PCA_CAT_SIGN));
+    pca_log("info: X without the town map");
+}
+
 void pca_info_update(const PCAFrame* f) {
     InfoState cur;
     InfoStr s;
     char msg[512], buf[96];
     int can;
 
+    if (info_available(f)) {
+        update_map_key(f);
+    }
     if (!info_available(f)) {
         if (s_have_base) {
             pca_log("info: baseline cleared");
@@ -1458,6 +1476,12 @@ void pca_info_update(const PCAFrame* f) {
 
 int pca_info_action(int action, const PCAFrame* f) {
     switch (action) {
+        case PCA_ACT_LOCATION:
+        case PCA_ACT_COORDS:
+            /* the world module answers these wherever it can; reaching here
+             * means there is no place to name (outside play, loading) */
+            pca_say("Not available here", INFO_ANSWER);
+            return 1;
         case PCA_ACT_TIME:
         case PCA_ACT_MONEY:
         case PCA_ACT_HELD:
@@ -1472,7 +1496,7 @@ int pca_info_action(int action, const PCAFrame* f) {
             return 0;
     }
     if (!info_available(f)) {
-        pca_say("Not available yet", INFO_ANSWER);
+        pca_say("Not available here", INFO_ANSWER);
         return 1;
     }
     switch (action) {

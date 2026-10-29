@@ -8,6 +8,11 @@
  *   wait_speech "text" [N]       wait until something spoken contains text
  *                                (case-insensitive), at most N frames (default 1800)
  *   press BUTTON [N]             press A B X Y START Z L R UP DOWN LEFT RIGHT for N frames (default 2)
+ *   hold BUTTON N                hold BUTTON for N frames without waiting: the next commands (wait,
+ *                                stick, action, wait_speech ...) run while it is held, e.g.
+ *                                "hold A 150", "wait 30", "stick 0 80 40" grabs furniture and pushes
+ *                                it north. A press or hold given meanwhile starts after it ends
+ *   release                      end a hold early (also drops presses still queued)
  *   mash BUTTON INTERVAL "text" [MAX]
  *                                press BUTTON every INTERVAL frames until something spoken
  *                                contains text (at most MAX presses, default 100)
@@ -86,6 +91,21 @@ static const struct {
     { "START", PAD_BUTTON_START }, { "Z", PAD_TRIGGER_Z }, { "L", PAD_TRIGGER_L }, { "R", PAD_TRIGGER_R },
     { "UP", PAD_BUTTON_UP }, { "DOWN", PAD_BUTTON_DOWN }, { "LEFT", PAD_BUTTON_LEFT }, { "RIGHT", PAD_BUTTON_RIGHT },
 };
+
+/* Pad bits of a button name (case-insensitive), 0 if unknown. */
+static u16 button_bits(const char* name) {
+    char up[16];
+    int j = 0;
+
+    for (; name[j] && j < 15; j++) up[j] = (char)toupper((unsigned char)name[j]);
+    up[j] = '\0';
+    for (int i = 0; i < (int)(sizeof(s_buttons) / sizeof(s_buttons[0])); i++) {
+        if (strcmp(up, s_buttons[i].name) == 0) {
+            return s_buttons[i].bits;
+        }
+    }
+    return 0;
+}
 
 static void lower_copy(char* dst, const char* src, int size) {
     int i = 0;
@@ -340,20 +360,33 @@ void pca_script_update(const PCAFrame* f) {
             return;
         } else if (strcmp(cmd, "press") == 0) {
             int frames;
+            u16 bits;
             p = quoted_arg(p, arg, sizeof(arg));
             frames = atoi(p) > 0 ? atoi(p) : 2;
-            for (int i = 0; i < (int)(sizeof(s_buttons) / sizeof(s_buttons[0])); i++) {
-                char up[16];
-                int j = 0;
-                for (; arg[j] && j < 15; j++) up[j] = (char)toupper((unsigned char)arg[j]);
-                up[j] = '\0';
-                if (strcmp(up, s_buttons[i].name) == 0) {
-                    pca_pad_press(s_buttons[i].bits, frames);
-                    break;
-                }
+            bits = button_bits(arg);
+            if (bits) {
+                pca_pad_press(bits, frames);
             }
             s_wait = frames + 2;
             return;
+        } else if (strcmp(cmd, "hold") == 0) {
+            /* queued like a press, but the script goes on: core's pad queue keeps the
+             * button down while later commands move the stick */
+            int frames;
+            u16 bits;
+            p = quoted_arg(p, arg, sizeof(arg));
+            frames = atoi(p) > 0 ? atoi(p) : 60;
+            bits = button_bits(arg);
+            if (!bits) {
+                pca_log("SCRIPT unknown button: %s", arg);
+                continue;
+            }
+            pca_pad_press(bits, frames);
+            pca_log("SCRIPT holding %s for %d frames", arg, frames);
+        } else if (strcmp(cmd, "release") == 0) {
+            /* a stick command blocks the script, so no stick override is active here */
+            pca_pad_clear();
+            pca_log("SCRIPT released held buttons");
         } else if (strcmp(cmd, "mash") == 0) {
             char name[16], text[LINE_LEN];
             int interval = 0, max = 0;
@@ -363,16 +396,7 @@ void pca_script_update(const PCAFrame* f) {
             while (*p && *p != ' ') p++;
             p = quoted_arg(p, text, sizeof(text));
             max = atoi(p);
-            s_mash_bits = 0;
-            for (int i = 0; i < (int)(sizeof(s_buttons) / sizeof(s_buttons[0])); i++) {
-                char up[16];
-                int j = 0;
-                for (; name[j] && j < 15; j++) up[j] = (char)toupper((unsigned char)name[j]);
-                up[j] = '\0';
-                if (strcmp(up, s_buttons[i].name) == 0) {
-                    s_mash_bits = s_buttons[i].bits;
-                }
-            }
+            s_mash_bits = button_bits(name);
             lower_copy(s_want, text, sizeof(s_want));
             s_heard = 0;
             s_mash_action = 0;

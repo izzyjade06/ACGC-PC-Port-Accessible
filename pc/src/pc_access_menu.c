@@ -50,6 +50,7 @@
 #include "m_font.h"
 #include "m_house.h"
 #include "m_msg.h"
+#include "m_museum_display.h"
 #include "lb_rtc.h"
 
 #include <dolphin/pad.h>
@@ -227,6 +228,7 @@ typedef struct {
     u32 last_choice_frame;
     int choice_type, choice_row;
     char choice_item[128];    /* what the cursor was on when the option was chosen */
+    char choice_note[256];    /* what a chosen option did ("Walls now show Rose") */
     char close_note[160];     /* "Released bass": spoken with "Closed" */
     u32 foreign_frame;        /* last frame an overlay this module doesn't narrate had focus */
     u32 foreign_switch_frame; /* last focus change between two such overlays (0 none) */
@@ -549,6 +551,21 @@ static const char* item_category(u16 item) {
     }
 }
 
+/* ". fossil" after a name, unless the name already ends in that word (the
+ * unidentified fossil is called "fossil"). */
+static void append_category(char* out, int size, u16 item) {
+    const char* c = item_category(item);
+    size_t ol = strlen(out), cl = strlen(c);
+
+    if (!c[0]) {
+        return;
+    }
+    if (ol >= cl && SDL_strcasecmp(out + ol - cl, c) == 0 && (ol == cl || out[ol - cl - 1] == ' ')) {
+        return;
+    }
+    append(out, size, ". %s", c);
+}
+
 /* What Nook pays for an item (ac_npc_shop_common.c:2987). */
 static u32 item_sell_price(u16 item) {
     if (item == EMPTY_NO) {
@@ -589,6 +606,27 @@ static void hand_name_now(Submenu* sm, char* out, int size, mHD_Ovl_c* hd) {
         char name[64];
         game_str(name, sizeof(name), mNW_get_image_name(sm, item - RSV_NW_ORIGINAL0), mNW_ORIGINAL_DESIGN_NAME_LEN);
         snprintf(out, size, "design%s%s", name[0] ? " " : "", name);
+        return;
+    }
+    if (ITEM_IS_RSVCLOTH(item)) {
+        /* Wear on a design (mTG_nw_st_wear_proc): the design list cursor
+         * stays on it until the clothes change (mHD_sasu2_move) */
+        mTG_Ovl_c* tg = sm->overlay->tag_ovl;
+        char name[64];
+        name[0] = '\0';
+        if (sm->overlay->needlework_ovl != NULL && tg != NULL &&
+            (tg->tags[0].table == mTG_TABLE_NEEDLEWORK || tg->tags[0].table == mTG_TABLE_CPORIGINAL_NW ||
+             tg->tags[0].table == mTG_TABLE_GBA_NW || tg->tags[0].table == mTG_TABLE_CARD_NW)) {
+            int idx = table_index(&tg->tags[0]);
+            if (idx >= 0 && idx < mNW_DESIGN_COUNT) {
+                game_str(name, sizeof(name), mNW_get_image_name(sm, idx), mNW_ORIGINAL_DESIGN_NAME_LEN);
+            }
+        }
+        if (name[0]) {
+            snprintf(out, size, "your design %s", name);
+        } else {
+            item_name(out, size, item);
+        }
         return;
     }
     if (item == EMPTY_NO && mail) {
@@ -820,6 +858,16 @@ static int collect_caught_count(mIV_Ovl_c* inv, int page) {
     return n;
 }
 
+/* Why the curator's list refuses a pocket item (mSM_check_item_for_curator:
+ * only normal items that mMmd_GetDisplayInfo says can be donated, and
+ * unidentified fossils, are selectable). */
+static const char* curator_cant_word(u16 item, int cond) {
+    if (cond != mPr_ITEM_COND_NORMAL) {
+        return "can't donate";
+    }
+    return mMmd_GetDisplayInfo(item) == mMmd_DISPLAY_ALREADY_DONATED ? "already in the museum" : "not for the museum";
+}
+
 static const char* iv_cant_word(int mode) {
     switch (mode) {
         case mSM_IV_OPEN_SELL:
@@ -871,7 +919,10 @@ static void describe_pocket(Submenu* sm, const mTG_tag_c* cur, int idx, int in_i
         item_name(out, size, item);
         item_count_suffix(out, size, item, detailed);
         if (detailed) {
-            append(out, size, ". %s", item_category(item));
+            append_category(out, size, item);
+            if (item == ITM_FOSSIL) {
+                append(out, size, ", not yet identified; Blathers at the museum can assess it");
+            }
         }
         if (cond == mPr_ITEM_COND_QUEST) {
             char a[96], b[96], c[96];
@@ -893,7 +944,7 @@ static void describe_pocket(Submenu* sm, const mTG_tag_c* cur, int idx, int in_i
         append(out, size, ", marked");
     }
     if (item != EMPTY_NO && !selectable) {
-        append(out, size, ", %s", iv_cant_word(mode));
+        append(out, size, ", %s", mode == mSM_IV_OPEN_CURATOR ? curator_cant_word(item, cond) : iv_cant_word(mode));
     }
     if (item != EMPTY_NO && cond != mPr_ITEM_COND_PRESENT) {
         if (mode == mSM_IV_OPEN_SELL && selectable) {
@@ -947,7 +998,7 @@ static void describe_haniwa_slot(Submenu* sm, int idx, int detailed, char* out, 
                 break;
         }
         if (detailed) {
-            append(out, size, ". %s", item_category(hi->item));
+            append_category(out, size, hi->item);
         }
     }
     if (detailed) {
@@ -993,7 +1044,7 @@ static void describe_catalog(Submenu* sm, const mTG_tag_c* cur, int detailed, ch
     item_name(name, sizeof(name), item);
     snprintf(out, size, "%s", name);
     if (detailed) {
-        append(out, size, ". %s", item_category(item));
+        append_category(out, size, item);
     }
     {
         int di = cl->item_data_idx & 1;
@@ -1807,8 +1858,12 @@ static int update_hand(Submenu* sm) {
 
         if (s.hand_ret || hd->info.ret_flag) {
             snprintf(text, sizeof(text), "Put back %s", prev_name);
-        } else if (tbl == mTG_TABLE_PLAYER) {
-            if (pcat == ITEM1_CAT_CLOTH) {
+        } else if (tbl == mTG_TABLE_PLAYER || ITEM_IS_RSVCLOTH(pi) ||
+                   (ITEM_IS_MYUMBRELLA_TOOL(pi) && Common_Get(now_private) != NULL &&
+                    Common_Get(now_private)->equipment == pi)) {
+            /* own designs are worn or held as an umbrella straight from the
+             * design list (mTG_nw_st_wear_proc / _umbrella_proc, hold_tbl NUM) */
+            if (pcat == ITEM1_CAT_CLOTH || ITEM_IS_RSVCLOTH(pi)) {
                 snprintf(text, sizeof(text), "Wearing %s", prev_name);
             } else if (pcat == ITEM1_CAT_FRUIT || pcat == ITEM1_CAT_KABU) {
                 /* mHD_open_end_proc_item_type3: fruit and turnips are eaten */
@@ -1837,6 +1892,16 @@ static int update_hand(Submenu* sm) {
         }
         if (now) {
             append(text, sizeof(text), ". Holding %s", now_name);
+            if (ov->inventory_ovl != NULL && ov->menu_info[mSM_OVL_INVENTORY].data0 == mSM_IV_OPEN_EXCHANGE &&
+                !hd->info.ret_flag) {
+                /* full-pockets swap: only closing empties the hand
+                 * (mTG_exchange_proc throws it down or lets it go) */
+                int creature = ITEM_IS_BALLOON(item) ||
+                               (ITEM_IS_ITEM1(item) && (ITEM_NAME_GET_CAT(item) == ITEM1_CAT_FISH ||
+                                                        ITEM_NAME_GET_CAT(item) == ITEM1_CAT_INSECT));
+                append(text, sizeof(text), ". Space on another item swaps again; Left Shift %s",
+                       creature ? "lets it go" : "drops it on the ground");
+            }
         }
     }
 
@@ -1976,6 +2041,30 @@ static void update_haniwa_msg(Submenu* sm) {
     }
 }
 
+/* What a decorating choice did, for the close announcement. Mech speaks the
+ * rest once the room has changed: Put on Wall / Spread on Floor ("Wallpaper
+ * now X; Y went to your pockets") and a design's mannequin or umbrella
+ * (mTG_nw_drop_furniture reserves it: "Placed mannequin wearing X 1 north"). */
+static void choice_effect(Submenu* sm) {
+    mTG_Ovl_c* tg = sm->overlay->tag_ovl;
+    const char* design = s.choice_item[0] ? s.choice_item : "your design";
+
+    s.choice_note[0] = '\0';
+    switch (s.choice_type) {
+        case mTG_TYPE_TAG_NW_SEL_STK_PATTERN:
+            /* reached from Use on Walls (row 2) or Use on Floor (row 3) of
+             * the level-2 popup (mTG_nw_stk_pat_proc reads tags[2]) */
+            if (s.choice_row <= 1 && tg != NULL) {
+                int floor = tg->tags[2].tag_row == 3;
+                snprintf(s.choice_note, sizeof(s.choice_note), "%s now show%s %s%s", floor ? "Floor" : "Walls",
+                         floor ? "s" : "", design, s.choice_row == 1 ? ", mixed up" : "");
+            }
+            break;
+        default:
+            break;
+    }
+}
+
 /* Remembers the popup option chosen with A this frame. */
 static void track_choice(Submenu* sm) {
     u32 trig = sm->overlay->menu_control.trigger;
@@ -1995,7 +2084,9 @@ static void track_choice(Submenu* sm) {
         s.choice_row = s.pop_row;
         /* the slot still holds the thing for throw-away / open animations */
         cursor_short_name(sm, s.choice_item, sizeof(s.choice_item));
-        pca_log("MENU chose '%s' (type %d row %d) on '%s'", lab, s.pop_type, s.pop_row, s.choice_item);
+        choice_effect(sm);
+        pca_log("MENU chose '%s' (type %d row %d) on '%s'%s%s", lab, s.pop_type, s.pop_row, s.choice_item,
+                s.choice_note[0] ? ": " : "", s.choice_note);
     }
 }
 
@@ -2312,6 +2403,7 @@ static void on_focus(Submenu* sm, int prev, int type) {
     pca_channel_reset(PCA_CH_MENU);
     s.queue_next = 0;
     s.last_choice[0] = '\0';
+    s.choice_note[0] = '\0';
     s.close_note[0] = '\0';
 
     /* page baselines: no announcement for the page we open on */
@@ -2381,13 +2473,15 @@ static void on_close(void) {
     /* A stack that closes while the editor's or menu2's overlay has focus
      * (letter storage, "Is this OK?") is theirs to announce. */
     if (s.root_owned && s.owned) {
-        char text[256];
+        char text[sizeof(s.choice_note) + 16];
         int flags = g_pca.frame - s.hand_speech_frame < 20 ? 0 : PCA_F_INTERRUPT;
         if (s.root == mSM_OVL_TIMEIN) {
             /* Start or A on OK always commits the clock (mTI_window_close) */
             snprintf(text, sizeof(text), "Clock set");
         } else if (s.close_note[0]) {
             snprintf(text, sizeof(text), "%s. Closed", s.close_note);
+        } else if (s.choice_note[0] && g_pca.frame - s.last_choice_frame < CHOICE_RECENT_FRAMES) {
+            snprintf(text, sizeof(text), "%s. Closed", s.choice_note);
         } else if (s.last_choice[0] && g_pca.frame - s.last_choice_frame < CHOICE_RECENT_FRAMES &&
                    strcmp(s.last_choice, "Quit") != 0) {
             snprintf(text, sizeof(text), "%s. Closed", s.last_choice);
@@ -2416,6 +2510,7 @@ static void on_close(void) {
     s.root_owned = 0;
     s.queue_next = 0;
     s.last_choice[0] = '\0';
+    s.choice_note[0] = '\0';
     s.close_note[0] = '\0';
     s.prev_stack_n = 0;
     s.mail_mask_valid = 0;
@@ -2481,7 +2576,13 @@ static void buzz_reason(const PCAFrame* f, char* out, int size) {
             } else if (in_inv && mode != mSM_IV_OPEN_NORMAL && mode != mSM_IV_OPEN_EXCHANGE &&
                        !((ov->inventory_ovl->selectable_item_bitfield >> idx) & 1)) {
                 const char* w = iv_cant_word(mode);
-                if (strcmp(w, "can't put away") == 0) {
+                int cond = mPr_GET_ITEM_COND(priv->inventory.item_conditions, idx);
+                if (mode == mSM_IV_OPEN_CURATOR && cond == mPr_ITEM_COND_NORMAL) {
+                    snprintf(out, size, "%s",
+                             mMmd_GetDisplayInfo(priv->inventory.pockets[idx]) == mMmd_DISPLAY_ALREADY_DONATED
+                                 ? "The museum already has that"
+                                 : "The museum doesn't take that");
+                } else if (strcmp(w, "can't put away") == 0) {
                     snprintf(out, size, "Can't put that away");
                 } else if (strncmp(w, "can't ", 6) == 0) {
                     snprintf(out, size, "Can't %s that", w + 6);
@@ -3042,7 +3143,8 @@ static void help_inventory(Submenu* sm, int more, char* out, int size) {
                 hand_thing_name(name, sizeof(name), hd->info.item, hd->info.item_cond, 0);
             }
             snprintf(out, size, "Pockets full%s%s. Move to one of your items and press Space to swap them. Left "
-                     "Shift or Enter lets the new one go.%s",
+                     "Shift or Enter closes and gets rid of whatever you are holding: a fish or bug is let go, "
+                     "anything else is dropped on the ground.%s",
                      name[0] ? ", holding " : "", name, HELP_MORE);
             return;
         }

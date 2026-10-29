@@ -2359,6 +2359,19 @@ int pca_editor_action(int action, const PCAFrame* f) {
                 return 1;
             }
             return 0;
+        case PCA_ACT_TRACK_GO:
+            /* the tracker would say B closes the menu; here B deletes */
+            if (editor_focus) {
+                pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "Can't walk now: the text editor is open. %s finishes, F1 "
+                         "lists its keys.", bind_name(g_pc_keybindings.start));
+                return 1;
+            }
+            if (c.cur == mSM_OVL_EDITENDCHK) {
+                pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "Can't walk now: answer Is this OK? first. %s confirms.",
+                         bind_name(g_pc_keybindings.a));
+                return 1;
+            }
+            return 0;
         case PCA_ACT_NAV_CANCEL:
             if (editor_focus) {
                 pca_sayf(PCA_F_INTERRUPT | PCA_F_USER, "%s deletes. Press Tab to type with your keyboard.",
