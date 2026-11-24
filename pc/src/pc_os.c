@@ -259,13 +259,6 @@ void OSInit(void) {
     {
         time_t unix_now = time(NULL);
 
-        struct tm* gmt = gmtime(&unix_now);
-        if (!gmt) { gc_epoch_offset_ticks = 0; return; }
-        struct tm utc_tm = *gmt;
-        utc_tm.tm_isdst = -1; /* let mktime determine DST */
-        time_t utc_as_local = mktime(&utc_tm);
-        s64 tz_offset_secs = (s64)difftime(unix_now, utc_as_local);
-
         if (g_pc_time_override >= 0 || g_pc_date_month > 0) {
             /* --time H[:M[:S]] / --date M/D[/Y] overrides */
             struct tm* lt = localtime(&unix_now);
@@ -284,6 +277,15 @@ void OSInit(void) {
                 if (ovr_time != (time_t)-1) unix_now = ovr_time;
             }
         }
+
+        /* the timezone offset at the time used, not today's: an override on
+         * the other side of a daylight-saving change has its own */
+        struct tm* gmt = gmtime(&unix_now);
+        if (!gmt) { gc_epoch_offset_ticks = 0; return; }
+        struct tm utc_tm = *gmt;
+        utc_tm.tm_isdst = -1; /* let mktime determine DST */
+        time_t utc_as_local = mktime(&utc_tm);
+        s64 tz_offset_secs = (s64)difftime(unix_now, utc_as_local);
 
         s64 gc_secs = (s64)(unix_now - GC_UNIX_EPOCH_DIFF) + tz_offset_secs;
         gc_epoch_offset_ticks = gc_secs * (s64)GC_TIMER_CLOCK;

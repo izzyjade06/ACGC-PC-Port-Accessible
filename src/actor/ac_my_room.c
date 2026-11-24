@@ -2368,3 +2368,24 @@ extern void aMR_SameFurnitureSwitchOFF(u16 ftr_name) {
         used++;
     }
 }
+
+#ifdef TARGET_PC
+/* pc_access_mech.c, read-only: the interaction bits of furniture actor ftr_id, whether its
+ * switch is on, and whether it has code of its own (a move or draw proc that may react to the
+ * switch a tap flips; a table or a box has none). */
+extern int aMR_PcFtrInfo(int ftr_id, u16* interaction_type, int* switch_on, int* has_code) {
+    if (l_aMR_work.ftr_actor_list != NULL && l_aMR_work.used_list != NULL && ftr_id >= 0 &&
+        ftr_id < l_aMR_work.list_size && l_aMR_work.used_list[ftr_id]) {
+        FTR_ACTOR* ftr_actor = &l_aMR_work.ftr_actor_list[ftr_id];
+        aFTR_PROFILE* profile = aMR_GetFurnitureProfile(ftr_actor->name);
+
+        *interaction_type = profile != NULL ? profile->interaction_type : 0;
+        *switch_on = ftr_actor->switch_bit != FALSE;
+        *has_code = profile != NULL && profile->vtable != NULL &&
+                    (profile->vtable->move_proc != NULL || profile->vtable->draw_proc != NULL);
+        return TRUE;
+    }
+
+    return FALSE;
+}
+#endif

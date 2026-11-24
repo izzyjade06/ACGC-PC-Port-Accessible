@@ -2078,7 +2078,7 @@ static int scenes_help(const PCAFrame* f, int tap) {
             n = snprintf(buf, sizeof(buf), "Museum entrance hall. Blathers stands at the counter: the tracker's %s "
                          "category finds him. Face him and press %s to donate fish, bugs, fossils and paintings, or "
                          "to have a fossil identified. The four exhibit rooms are under %s. M says museum progress.",
-                         pca_category_name(PCA_CAT_SPECIAL_NPC), a, pca_category_name(PCA_CAT_DOOR));
+                         pca_category_name(PCA_CAT_SPECIAL_NPC), a, pca_category_name(PCA_CAT_BUILDING));
         } else {
             n = snprintf(buf, sizeof(buf), "%s. The tracker's %s category lists the exhibits and empty spots; End "
                          "walks to one, then press %s to read it. Donations go through Blathers in the entrance "
@@ -2220,6 +2220,14 @@ static int scenes_world_action(int action, const PCAFrame* f) {
             return 0;
         case PCA_ACT_STEP_TOGGLE:
             s_step_used_ticks = f->ticks ? f->ticks : 1;
+            return 0;
+        case PCA_ACT_COORDS:
+            /* the title's demo town and its actor are not the player's: answer
+             * like G does there instead of reading the demo's position */
+            if (f->game_class == PCA_GAME_PLAY && (f->scene == SCENE_TITLE_DEMO || f->title_demo)) {
+                pca_say("Title screen. No position here", PCA_F_INTERRUPT | PCA_F_USER);
+                return 1;
+            }
             return 0;
         case PCA_ACT_TRACK_GO: {
             char route[200];

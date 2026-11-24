@@ -230,6 +230,7 @@ typedef struct {
     char choice_item[128];    /* what the cursor was on when the option was chosen */
     char choice_note[256];    /* what a chosen option did ("Walls now show Rose") */
     char close_note[160];     /* "Released bass": spoken with "Closed" */
+    int choice_kept;          /* the choice outlived a return to the pockets (the stack closes next) */
     u32 foreign_frame;        /* last frame an overlay this module doesn't narrate had focus */
     u32 foreign_switch_frame; /* last focus change between two such overlays (0 none) */
     u32 mail_mask;          /* used pocket letter slots, last frame an owned overlay had focus */
@@ -594,6 +595,13 @@ static void hand_thing_name(char* out, int size, u16 item, u32 cond, int mail) {
         item_name(out, size, item);
         item_count_suffix(out, size, item, 0);
     }
+}
+
+/* Closing the full-pockets swap screen lets a fish, insect or balloon go and
+ * drops anything else on the ground (mTG_exchange_proc). */
+static int held_lets_go(u16 item) {
+    return ITEM_IS_BALLOON(item) || (ITEM_IS_ITEM1(item) && (ITEM_NAME_GET_CAT(item) == ITEM1_CAT_FISH ||
+                                                             ITEM_NAME_GET_CAT(item) == ITEM1_CAT_INSECT));
 }
 
 /* Name of what the hand holds right now; a held letter names its sender and
@@ -1600,8 +1608,8 @@ static void inventory_title(Submenu* sm, char* out, int size) {
             mHD_Ovl_c* hd = ov->hand_ovl;
             if (hd != NULL && hd->info.item != EMPTY_NO) {
                 hand_thing_name(tmp, sizeof(tmp), hd->info.item, hd->info.item_cond, 0);
-                snprintf(out, size,
-                         "Pockets full, holding %s. Drop it on an item to swap, or press Left Shift to let it go", tmp);
+                snprintf(out, size, "Pockets full, holding %s. Drop it on an item to swap, or press Left Shift to %s",
+                         tmp, held_lets_go(hd->info.item) ? "let it go" : "drop it on the ground");
             } else {
                 snprintf(out, size, "Pockets full");
             }
@@ -1894,13 +1902,9 @@ static int update_hand(Submenu* sm) {
             append(text, sizeof(text), ". Holding %s", now_name);
             if (ov->inventory_ovl != NULL && ov->menu_info[mSM_OVL_INVENTORY].data0 == mSM_IV_OPEN_EXCHANGE &&
                 !hd->info.ret_flag) {
-                /* full-pockets swap: only closing empties the hand
-                 * (mTG_exchange_proc throws it down or lets it go) */
-                int creature = ITEM_IS_BALLOON(item) ||
-                               (ITEM_IS_ITEM1(item) && (ITEM_NAME_GET_CAT(item) == ITEM1_CAT_FISH ||
-                                                        ITEM_NAME_GET_CAT(item) == ITEM1_CAT_INSECT));
+                /* full-pockets swap: only closing empties the hand */
                 append(text, sizeof(text), ". Space on another item swaps again; Left Shift %s",
-                       creature ? "lets it go" : "drops it on the ground");
+                       held_lets_go(item) ? "lets it go" : "drops it on the ground");
             }
         }
     }
@@ -2244,6 +2248,12 @@ static void update_tag(Submenu* sm, int type) {
                                   cur->tag_row == ov->inventory_ovl->page_order[0] &&
                                   g_pca.frame - s.page_spoke_frame <= 2;
             s.cur_wait = 0;
+            if (s.choice_kept) {
+                /* back on the pockets with the menu open: that choice is done */
+                s.choice_kept = 0;
+                s.last_choice[0] = '\0';
+                s.choice_note[0] = '\0';
+            }
             if ((hand_spoke && !pos_changed) || tab_just_spoken) {
                 /* the hand / page announcement already covers this change
                  * (R puts the cursor on the new page's tab) */
@@ -2402,8 +2412,15 @@ static void on_focus(Submenu* sm, int prev, int type) {
     reset_tracking();
     pca_channel_reset(PCA_CH_MENU);
     s.queue_next = 0;
-    s.last_choice[0] = '\0';
-    s.choice_note[0] = '\0';
+    /* a design-list choice that closes the menu (Basic Paste, Use on Floor,
+     * Drop as Clothes) hands focus back to the pockets for a few frames
+     * first: keep it for the close line. The next cursor read drops it if
+     * the menu stays open. */
+    s.choice_kept = returning && s.last_choice[0] && g_pca.frame - s.last_choice_frame < CHOICE_RECENT_FRAMES;
+    if (!s.choice_kept) {
+        s.last_choice[0] = '\0';
+        s.choice_note[0] = '\0';
+    }
     s.close_note[0] = '\0';
 
     /* page baselines: no announcement for the page we open on */
@@ -2512,6 +2529,7 @@ static void on_close(void) {
     s.last_choice[0] = '\0';
     s.choice_note[0] = '\0';
     s.close_note[0] = '\0';
+    s.choice_kept = 0;
     s.prev_stack_n = 0;
     s.mail_mask_valid = 0;
     reset_tracking();
@@ -3451,11 +3469,93 @@ void pca_menu_update(const PCAFrame* f) {
     update_buzzer(f);
 }
 
+/* End / Ctrl+Return with a menu narrated here open: the tracker would only
+ * say "a menu is open". Name it and what Left Shift does first: it puts a
+ * held thing back, closes a popup, steps back to the overlay below, or in
+ * the full-pockets swap screen gets rid of what is held. */
+static void cant_walk_text(Submenu* sm, int type, char* out, int size) {
+    Submenu_Overlay_c* ov = sm->overlay;
+    mHD_Ovl_c* hd = ov->hand_ovl;
+    mTG_Ovl_c* tg = ov->tag_ovl;
+    int mode = ov->menu_info[mSM_OVL_INVENTORY].data0;
+    int holding = hd != NULL && (hd->info.item != EMPTY_NO || !mMl_check_not_used_mail(&hd->info.mail));
+    int parent = ov->menu_info[type].pre_menu_type;
+    char held[128];
+
+    held[0] = '\0';
+    if (holding) {
+        hand_name_now(sm, held, sizeof(held), hd);
+    }
+    if (type == mSM_OVL_WARNING) {
+        if (ov->menu_info[mSM_OVL_WARNING].data0 == mWR_WARNING_MAILBOX) {
+            snprintf(out, size, "Can't walk now: answer the warning first. Space confirms, Left Shift answers No");
+        } else {
+            snprintf(out, size, "Can't walk now: a warning is open. Space closes it");
+        }
+        return;
+    }
+    if (type == mSM_OVL_TIMEIN) {
+        snprintf(out, size, "Can't walk now: set the clock first. Enter sets it");
+        return;
+    }
+    if (type == mSM_OVL_INVENTORY && mode == mSM_IV_OPEN_EXCHANGE && hd != NULL && hd->info.item != EMPTY_NO) {
+        snprintf(out, size, "Can't walk now: pockets full, holding %s. Space on one of your items swaps them; "
+                 "Left Shift %s and closes", held,
+                 held_lets_go(hd->info.item) ? "lets it go" : "drops it on the ground");
+        return;
+    }
+    if (type == mSM_OVL_INVENTORY && mode == mSM_IV_OPEN_QUEST) {
+        /* the Give / Quit popup opens at once */
+        snprintf(out, size, "Can't walk now: choose Give or Quit, or Left Shift closes without giving");
+        return;
+    }
+    if (type == mSM_OVL_INVENTORY && !holding && (tg == NULL || tag_level(tg) < 1)) {
+        /* Sell / Give / Donate...: an item is being asked for */
+        switch (mode) {
+            case mSM_IV_OPEN_SELL:
+                snprintf(out, size, "Can't walk now: choose what to sell, or Left Shift stops selling");
+                return;
+            case mSM_IV_OPEN_GIVE:
+            case mSM_IV_OPEN_PASSWORD:
+            case mSM_IV_OPEN_TAKE:
+            case mSM_IV_OPEN_SHRINE:
+            case mSM_IV_OPEN_CURATOR:
+            case mSM_IV_OPEN_PUTIN_FTR:
+            case mSM_IV_OPEN_MINIDISK:
+            case mSM_IV_OPEN_SEND_MAIL:
+                snprintf(out, size, "Can't walk now: choose an item first, or Left Shift cancels");
+                return;
+            default:
+                break;
+        }
+    }
+    snprintf(out, size, "Can't walk now: %s open", s_menu_titles[type][0] ? s_menu_titles[type] : "a menu");
+    if (tg != NULL && tag_level(tg) >= 1) {
+        append(out, size, ". Left Shift closes the options; press it again to close the menu");
+    } else if (holding) {
+        append(out, size, ", holding %s. Left Shift puts it back; press it again to close the menu", held);
+    } else if (parent > mSM_OVL_NONE && parent < mSM_OVL_NUM && parent != type && s_menu_titles[parent][0]) {
+        append(out, size, ", Left Shift goes back to %s", s_menu_titles[parent]);
+    } else {
+        append(out, size, ", Left Shift closes it");
+    }
+}
+
 int pca_menu_action(int action, const PCAFrame* f) {
     Submenu* sm;
     char text[MENU_TEXT];
     int type;
 
+    if (action == PCA_ACT_TRACK_GO || action == PCA_ACT_CURSOR_GO) {
+        sm = get_submenu(f);
+        if (sm == NULL || !f->menu_open || !s.owned || sm->current_menu_type != s.focus) {
+            return 0;
+        }
+        cant_walk_text(sm, s.focus, text, sizeof(text));
+        pca_say(text, PCA_F_INTERRUPT | PCA_F_USER);
+        pca_log("MENU can't walk: %s", text);
+        return 1;
+    }
     if (action != PCA_ACT_READ_CONTEXT) {
         return 0;
     }

@@ -505,7 +505,11 @@ static const InfoEventName s_event_names[] = {
     { mEv_EVENT_HARVEST_FESTIVAL, 0, "Harvest Festival" },
     { mEv_EVENT_SALE_DAY, 0, "Sale Day" },
     { mEv_EVENT_SNOW_DAY, 0, "Snow Day" },
-    { mEv_EVENT_TOY_DAY_SONCHO, 0, "Toy Day" },
+    { mEv_EVENT_TOY_DAY_SONCHO, 0, "Tortimer's Toy Day gifts" },
+    /* the talk event is the only one marking December 24 itself, the day of
+     * the town's "Happy Holidays!" (m_event_schedule.c_inc); Jingle comes that
+     * night and stays a visitor below */
+    { mEv_EVENT_TALK_TOY_DAY, 0, "Toy Day" },
     { mEv_EVENT_SNOWMAN_SEASON, 0, "Snowman season" },
     { mEv_EVENT_NEW_YEARS_EVE_COUNTDOWN, 0, "New Year's Eve countdown" },
     { mEv_EVENT_PLAYER_BIRTHDAY, 0, "Your birthday" },
@@ -515,27 +519,80 @@ static const InfoEventName s_event_names[] = {
     { mEv_EVENT_KABU_PEDDLER, 1, "Joan, selling turnips" },
     { mEv_EVENT_KK_SLIDER, 1, "K.K. Slider, performing at the station" },
     { mEv_EVENT_DOZAEMON, 1, "Gulliver, washed up on the beach" },
-    { mEv_EVENT_ARTIST, 1, "Wendell" },
+    { mEv_EVENT_ARTIST, 1, "Wendell, a hungry artist" },
     { mEv_EVENT_BROKER_SALE, 1, "Crazy Redd's tent" },
     { mEv_EVENT_DESIGNER, 1, "Gracie" },
     { mEv_EVENT_GYPSY, 1, "Katrina's fortune tent" },
-    { mEv_EVENT_CARPET_PEDDLER, 1, "Saharah" },
+    { mEv_EVENT_CARPET_PEDDLER, 1, "Saharah, trading carpets" },
     { mEv_EVENT_SUMMER_CAMPER, 1, "a summer camper" },
-    { mEv_EVENT_TOY_DAY_JINGLE, 1, "Jingle" },
+    { mEv_EVENT_TOY_DAY_JINGLE, 1, "Jingle, bringing presents" },
     { mEv_EVENT_HARVEST_FESTIVAL_FRANKLIN, 1, "Franklin, at the Harvest Festival" },
-    { mEv_EVENT_GHOST, 1, "Wisp" },
+    /* the tracker and his nameplate say "Ghost" until he gives his name */
+    { mEv_EVENT_GHOST, 1, "Wisp the ghost" },
     { mEv_EVENT_MASK_NPC, 1, "a visitor" },
 };
 #define NUM_EVENT_NAMES ((int)(sizeof(s_event_names) / sizeof(s_event_names[0])))
 
-/* One event: "Fishing Tourney, 6 AM to 6 PM, now, at C-4". Returns 1 if added. */
+/* Plaza events: the game keeps no place for them, but each map is set up in
+ * the wishing well or pond acre (m_event_map_npc_data.c_inc block_kind,
+ * ac_event_manager.c make_FG_in_reserved_block; Tortimer: soncho_start).
+ * stand: the tracker's landmark there (Landmarks), "" for none. */
+static const struct {
+    s16 event;
+    u32 kind;
+    const char* stand;
+} s_event_places[] = {
+    { mEv_EVENT_NEW_YEARS_DAY, mRF_BLOCKKIND_SHRINE, "" },
+    { mEv_EVENT_CHERRY_BLOSSOM_FESTIVAL, mRF_BLOCKKIND_SHRINE, "picnic mats" },
+    { mEv_EVENT_SPORTS_FAIR_AEROBICS, mRF_BLOCKKIND_SHRINE, "aerobics radio" },
+    { mEv_EVENT_SPORTS_FAIR_FOOT_RACE, mRF_BLOCKKIND_SHRINE, "" },
+    { mEv_EVENT_SPORTS_FAIR_BALL_TOSS, mRF_BLOCKKIND_SHRINE, "ball toss baskets" },
+    { mEv_EVENT_SPORTS_FAIR_TUG_OF_WAR, mRF_BLOCKKIND_SHRINE, "" },
+    { mEv_EVENT_MORNING_AEROBICS, mRF_BLOCKKIND_SHRINE, "aerobics radio" },
+    { mEv_EVENT_HARVEST_FESTIVAL, mRF_BLOCKKIND_SHRINE, "Harvest Festival tables" },
+    { mEv_EVENT_GROUNDHOG_DAY, mRF_BLOCKKIND_SHRINE, "Groundhog Day stand" },
+    { mEv_EVENT_TOY_DAY_SONCHO, mRF_BLOCKKIND_SHRINE, "" },
+    { mEv_EVENT_FIREWORKS_SHOW, mRF_BLOCKKIND_POOL, "festival stand" },
+    { mEv_EVENT_FISHING_TOURNEY_1, mRF_BLOCKKIND_POOL, "fishing tourney stand" },
+    { mEv_EVENT_FISHING_TOURNEY_2, mRF_BLOCKKIND_POOL, "fishing tourney stand" },
+    { mEv_EVENT_HARVEST_MOON_FESTIVAL, mRF_BLOCKKIND_POOL, "" },
+    { mEv_EVENT_NEW_YEARS_EVE_COUNTDOWN, mRF_BLOCKKIND_POOL, "countdown board" },
+    { mEv_EVENT_METEOR_SHOWER, mRF_BLOCKKIND_POOL, "" },
+};
+
+/* "at the countdown board, B-1" / "at the wishing well, D-4". Returns 1 if written. */
+static int event_plaza(int e, char* out, int size) {
+    char acre[32];
+    int bx, bz;
+
+    for (int i = 0; i < (int)(sizeof(s_event_places) / sizeof(s_event_places[0])); i++) {
+        if (s_event_places[i].event != e) {
+            continue;
+        }
+        if (!mFI_BlockKind2BkNum(&bx, &bz, s_event_places[i].kind)) {
+            return 0;
+        }
+        acre_label(bx, bz, acre, sizeof(acre));
+        if (s_event_places[i].stand[0]) {
+            snprintf(out, size, "at the %s, %s", s_event_places[i].stand, acre);
+        } else {
+            snprintf(out, size, "%s, %s",
+                     s_event_places[i].kind == mRF_BLOCKKIND_POOL ? "by the pond" : "at the wishing well", acre);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* One event: "Fishing Tourney, 6 AM to 6 PM, now, at the fishing tourney stand, B-1",
+ * "Joan, selling turnips, ..., now, at C-4". Returns 1 if added. */
 static int event_describe(InfoStr* s, const InfoEventName* ev, int first) {
     int e = ev->event;
     int hour = Common_Get(time.rtc_time.hour);
     u32 mask;
     int lo = -1, hi = -1;
     int bx, bz;
-    char a[16], b[16], acre[32];
+    char a[16], b[16], acre[32], place[96];
 
     if (!mEv_check_run_today(e)) {
         return 0;
@@ -573,10 +630,13 @@ static int event_describe(InfoStr* s, const InfoEventName* ev, int first) {
         str_add(s, ", now");
     } else if (lo >= 0 && hi < hour) {
         str_add(s, ", over");
+        return 1;
     } else if (lo >= 0 && lo > hour) {
         str_add(s, ", later");
     }
-    if (mEv_get_event_place(e, &bx, &bz)) {
+    if (event_plaza(e, place, sizeof(place))) {
+        str_add(s, ", %s", place);
+    } else if (mEv_get_event_place(e, &bx, &bz)) {
         acre_label(bx, bz, acre, sizeof(acre));
         str_add(s, ", at %s", acre);
     }

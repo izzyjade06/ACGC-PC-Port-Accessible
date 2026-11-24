@@ -346,6 +346,37 @@ static int heap_pop(void) {
     return top;
 }
 
+/* Zone the current walk keeps out of where it can (pca_nav_avoid_next): a
+ * tree bug's trunk, where every step adds to its stress whatever the speed
+ * (aINS_get_stress_sub, ac_insect_move.c_inc:117-150: x5 within 40 units,
+ * x2 within 60), so routing round it matters and walking slower does not.
+ * `next` is armed by the caller and taken by the next walk_start. */
+#define AVOID_COST_NEAR 60        /* within the zone: six tiles of detour */
+#define AVOID_COST_EDGE 8         /* within 20 units beyond it */
+static struct {
+    int active;
+    float x, z, r;
+} s_avoid, s_avoid_next;
+
+/* Extra cost of standing on unit (ux, uz) for the current walk. */
+static u32 avoid_cost(int ux, int uz) {
+    float dx, dz, d2;
+
+    if (!s_avoid.active) {
+        return 0;
+    }
+    dx = unit_centre(ux) - s_avoid.x;
+    dz = unit_centre(uz) - s_avoid.z;
+    d2 = dx * dx + dz * dz;
+    if (d2 < s_avoid.r * s_avoid.r) {
+        return AVOID_COST_NEAR;
+    }
+    if (d2 < (s_avoid.r + 20.0f) * (s_avoid.r + 20.0f)) {
+        return AVOID_COST_EDGE;
+    }
+    return 0;
+}
+
 /* Octile distance to the nearest goal (0 for a flood). */
 static u32 heuristic(const NavGoals* g, int ux, int uz) {
     u32 best = 0xFFFFFFFFu;
@@ -377,11 +408,25 @@ static int is_goal(const NavGoals* g, int ux, int uz) {
  * area (Dijkstra) and returns -1. Returns the goal node reached, or -1. */
 static int nav_search(int sx, int sz, const NavGoals* goals, int use_dyn) {
     int start;
+    int start_mask = -1; /* edges out of a start unit that can't be stood on, -1: the normal ones */
 
     if (!grid_in(sx, sz)) {
         return -1;
     }
     edge_epoch_refresh();
+    if (!pca_world_unit_walkable(sx, sz)) {
+        /* standing in the low corner of a slanted unit (the countdown
+         * board's front corners) or another unit the world calls blocked:
+         * its own corners would make every edge a cliff, so leave it by any
+         * edge with a corner at the player's height */
+        start_mask = 0;
+        for (int d = 0; d < 4; d++) {
+            if (grid_in(sx + s_dx4[d], sz + s_dz4[d]) &&
+                (pca_world_can_step(sx, sz, d) || pca_world_can_leave(sx, sz, d, g_pca.py))) {
+                start_mask |= 1 << d;
+            }
+        }
+    }
     s_search_id++;
     s_hn = 0;
     start = node_of(sx, sz);
@@ -403,7 +448,7 @@ static int nav_search(int sx, int sz, const NavGoals* goals, int use_dyn) {
         if (goals && is_goal(goals, ux, uz)) {
             return n;
         }
-        mask = node_edges(n, ux, uz);
+        mask = (n == start && start_mask >= 0) ? start_mask : node_edges(n, ux, uz);
         for (int k = 0; k < 8; k++) {
             int nx = ux + s_dx8[k], nz = uz + s_dz8[k];
             int m, cost;
@@ -448,6 +493,9 @@ static int nav_search(int sx, int sz, const NavGoals* goals, int use_dyn) {
             }
             if (s_done[m] == s_search_id) {
                 continue;
+            }
+            if (goals && !is_goal(goals, nx, nz)) {
+                cost += (int)avoid_cost(nx, nz); /* walks only: the distance flood stays true */
             }
             ng = s_g[n] + (u32)cost;
             if (s_seen[m] != s_search_id) {
@@ -539,7 +587,9 @@ static int flood_ensure(const PCAFrame* f) {
 }
 
 /* Walking distance in tiles; an unwalkable unit (tree, rock, house) counts as
- * the distance to its nearest reachable neighbour plus one. */
+ * the distance to its nearest reachable neighbour plus one. A unit one can
+ * stand on that the flood never reached is unreachable (a cliff top, the
+ * far bank), however close a reached neighbour is. */
 int pca_nav_path_distance(int ux, int uz) {
     const PCAFrame* f = &g_pca;
     int best = -1;
@@ -551,6 +601,9 @@ int pca_nav_path_distance(int ux, int uz) {
     n = node_of(ux, uz);
     if (s_flood[n] != NAV_NONE16) {
         return (s_flood[n] + 5) / 10;
+    }
+    if (pca_world_unit_walkable(ux, uz)) {
+        return -1;
     }
     for (int k = 0; k < 8; k++) {
         int nx = ux + s_dx8[k], nz = uz + s_dz8[k];
@@ -800,6 +853,13 @@ static void announce_arrival(void) {
 
     name[0] = '\0';
     s_arrived_name[0] = '\0';
+    if (pca_tracker_arrival_quiet()) {
+        /* the tracker says what happened instead, this same frame ("Evening
+         * cicada flew away", a character who moved is walked to again): two
+         * interrupting lines would cut this one off unheard */
+        pca_log("NAV arrival line left to the tracker");
+        return;
+    }
     if (s_walk.label[0]) {
         snprintf(name, sizeof(name), "%s", s_walk.label);
     } else if (s_walk.adjacent) {
@@ -1084,6 +1144,25 @@ static void walk_arrive(const PCAFrame* f) {
     if (s_walk.press && s_walk.press_dir >= 0 && s_walk.press_dir <= 3) {
         turn_start(f, (s16)(s_walk.press_dir * 0x4000), TURN_ARRIVE);
         return;
+    }
+    {
+        int sx;
+        int sz;
+
+        /* a plain walk stops facing the way it went, often a little off the
+         * axis, and the shovel then digs a diagonal unit (it picks the
+         * neighbour whose centre is nearest in angle, seen from where the
+         * player stands, mPlib_Check_scoop_after): turn to face the centre of
+         * the straight neighbour nearest the facing, so Space digs the unit
+         * straight ahead */
+        if (pca_mech_scoop_unit(&sx, &sz) && sx != f->ux && sz != f->uz) {
+            int d = (int)((((u16)f->yaw + 0x2000) & 0xFFFF) >> 14); /* 0 = south, as PCA_DIR_* */
+
+            pca_log("NAV squaring up for the shovel (target %d,%d)", sx, sz);
+            turn_start(f, yaw_to_point(f, unit_centre(f->ux + s_dx4[d]), unit_centre(f->uz + s_dz4[d])),
+                       TURN_ARRIVE);
+            return;
+        }
     }
     announce_arrival();
 }
@@ -1402,21 +1481,37 @@ static int door_press_dir(const PCAFrame* f, int tx, int tz) {
     return -1;
 }
 
-static int walk_start(int ux, int uz, int adjacent, const char* label, int face, s16 face_yaw);
+static int walk_start(int ux, int uz, int adjacent, const char* label, int face, s16 face_yaw, int quiet_len);
 
 int pca_nav_walk_to(int ux, int uz, int adjacent, const char* label) {
-    return walk_start(ux, uz, adjacent, label, 0, 0);
+    return walk_start(ux, uz, adjacent, label, 0, 0, -1);
 }
 
 int pca_nav_walk_to_facing(int ux, int uz, s16 yaw, const char* label) {
-    return walk_start(ux, uz, 0, label, 1, yaw);
+    return walk_start(ux, uz, 0, label, 1, yaw, -1);
 }
 
-static int walk_start(int ux, int uz, int adjacent, const char* label, int face, s16 face_yaw) {
+int pca_nav_walk_to_quiet(int ux, int uz, int adjacent, const char* label, int quiet_len) {
+    return walk_start(ux, uz, adjacent, label, 0, 0, quiet_len);
+}
+
+void pca_nav_avoid_next(float x, float z, float r) {
+    s_avoid_next.active = r > 0.0f;
+    s_avoid_next.x = x;
+    s_avoid_next.z = z;
+    s_avoid_next.r = r;
+}
+
+/* quiet_len >= 0: a route that short starts without "Walking to X" (a
+ * re-plan after the target moved a step: only the arrival is news). */
+static int walk_start(int ux, int uz, int adjacent, const char* label, int face, s16 face_yaw, int quiet_len) {
     const PCAFrame* f = &g_pca;
     char buf[192];
     int empty;
 
+    /* the avoid zone armed for this walk (if any); any other walk has none */
+    s_avoid = s_avoid_next;
+    s_avoid_next.active = 0;
     if (f->game_class != PCA_GAME_PLAY || !f->play || !f->player || !grid_setup()) {
         pca_say("Can't walk here", PCA_F_INTERRUPT | PCA_F_USER);
         return 0;
@@ -1486,6 +1581,10 @@ static int walk_start(int ux, int uz, int adjacent, const char* label, int face,
     pca_ambient_pause_ms(AMBIENT_PAUSE);
     if (empty) {
         return 1; /* a short lean; the arrival line follows at once */
+    }
+    if (s_walk.len <= quiet_len) {
+        pca_log("NAV quiet start (%d steps)", s_walk.len);
+        return 1;
     }
     if (pca_verbosity() == 0) {
         snprintf(buf, sizeof(buf), "Walking");
@@ -1837,7 +1936,15 @@ static void cursor_speak(const PCAFrame* f) {
             snprintf(ctx + n, sizeof(ctx) - n, ", acre %s, column %d, row %d", acre[0] ? acre : "?",
                      (s_cur.x & 15) + 1, (s_cur.z & 15) + 1);
         } else {
-            snprintf(ctx + n, sizeof(ctx) - n, ", column %d, row %d", (s_cur.x & 15) + 1, (s_cur.z & 15) + 1);
+            char pos[96];
+
+            /* room interior rows and columns, as Alt+G says them */
+            if (pca_world_room_pos_text(s_cur.x, s_cur.z, 0, pos, sizeof(pos))) {
+                pos[0] = (char)(pos[0] - 'A' + 'a');
+                snprintf(ctx + n, sizeof(ctx) - n, ", %s", pos);
+            } else {
+                snprintf(ctx + n, sizeof(ctx) - n, ", column %d, row %d", (s_cur.x & 15) + 1, (s_cur.z & 15) + 1);
+            }
         }
     }
     pca_set_context_text(ctx);

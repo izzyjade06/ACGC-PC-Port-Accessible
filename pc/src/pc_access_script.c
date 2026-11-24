@@ -6,7 +6,9 @@
  * One command per line ('#' starts a comment):
  *   wait N                       wait N frames
  *   wait_speech "text" [N]       wait until something spoken contains text
- *                                (case-insensitive), at most N frames (default 1800)
+ *                                (case-insensitive), at most N frames (default 1800); a line
+ *                                said since the previous command began counts too (the menu
+ *                                line a "press DOWN" just caused)
  *   press BUTTON [N]             press A B X Y START Z L R UP DOWN LEFT RIGHT for N frames (default 2)
  *   hold BUTTON N                hold BUTTON for N frames without waiting: the next commands (wait,
  *                                stick, action, wait_speech ...) run while it is held, e.g.
@@ -60,6 +62,13 @@ static int s_mash_timer = 0;
 static int s_mash_action = 0;       /* mash_action: action id instead of a button */
 static int s_walk_frames = 0;       /* walk_to: frames left while the auto-walk runs */
 static int s_walk_x = 0, s_walk_z = 0;
+/* The last lines spoken (lowercase), so wait_speech also hears what the
+ * previous command already caused: s_batch_seq is s_recent_seq when the
+ * commands now running began. */
+#define RECENT_MAX 16
+static char s_recent[RECENT_MAX][PC_ACCESS_SPEECH_MAX];
+static int s_recent_seq = 0;
+static int s_batch_seq = 0;
 
 static const struct {
     const char* name;
@@ -159,14 +168,31 @@ int pca_script_active(void) {
 }
 
 void pca_script_on_speech(const char* text) {
-    char low[PC_ACCESS_SPEECH_MAX];
-    if (!s_active || !s_want[0]) {
+    char* low;
+    if (!s_active) {
         return;
     }
-    lower_copy(low, text, sizeof(low));
-    if (strstr(low, s_want)) {
+    low = s_recent[s_recent_seq % RECENT_MAX];
+    lower_copy(low, text, PC_ACCESS_SPEECH_MAX);
+    s_recent_seq++;
+    if (s_want[0] && strstr(low, s_want)) {
         s_heard = 1;
     }
+}
+
+/* Was s_want in a line spoken since line number `since`? */
+static int heard_since(int since) {
+    int first = s_recent_seq - RECENT_MAX;
+
+    if (since > first) {
+        first = since;
+    }
+    for (int i = first < 0 ? 0 : first; i < s_recent_seq; i++) {
+        if (strstr(s_recent[i % RECENT_MAX], s_want)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* Debug map of the current field for diagnosing navigation:
@@ -279,6 +305,8 @@ static void finish(void) {
 }
 
 void pca_script_update(const PCAFrame* f) {
+    int since;
+
     (void)f;
     if (!s_active) {
         return;
@@ -340,6 +368,8 @@ void pca_script_update(const PCAFrame* f) {
         return;
     }
 
+    since = s_batch_seq;
+    s_batch_seq = s_recent_seq;
     while (s_pc < s_count) {
         char cmd[32], arg[LINE_LEN];
         const char* p = s_lines[s_pc++];
@@ -356,7 +386,8 @@ void pca_script_update(const PCAFrame* f) {
             p = quoted_arg(p, arg, sizeof(arg));
             lower_copy(s_want, arg, sizeof(s_want));
             s_want_frames = atoi(p) > 0 ? atoi(p) : 1800;
-            s_heard = 0;
+            /* said during the previous command (a press's own frames)? */
+            s_heard = s_want[0] && heard_since(since);
             return;
         } else if (strcmp(cmd, "press") == 0) {
             int frames;

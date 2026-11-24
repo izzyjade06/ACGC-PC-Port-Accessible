@@ -451,15 +451,15 @@ static const WStructDef s_struct_defs[STRUCTURE_END - STRUCTURE_START] = {
     SI(FORTUNE_TENT) = { "Katrina's tent", PCA_CAT_BUILDING, -1, 1, -1, 1, BU | BA, 0, 2, DK_WALK_N, NULL },
     SI(DESIGNER_CAR) = { "Gracie's car", PCA_CAT_POI, -1, 1, -1, 1, BU | BA, 0, 0, DK_NONE, NULL },
     SI(KAMAKURA) = { "Igloo", PCA_CAT_BUILDING, -1, 1, -1, 1, BU | BA, 0, 1, DK_WALK_N, NULL },
-    SIR(SAKURA_TABLE0, SAKURA_TABLE1) = { "Picnic blanket", PCA_CAT_POI, 0, 0, 0, 0, 0, 0, 0, DK_NONE, NULL },
+    SIR(SAKURA_TABLE0, SAKURA_TABLE1) = { "Picnic mat", PCA_CAT_POI, 0, 0, 0, 0, 0, 0, 0, DK_NONE, NULL },
     SI(AEROBICS_RADIO) = { "Aerobics radio", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE, NULL },
     SIR(FIREWORKS_STALL0, FIREWORKS_STALL1) = { "Festival stand", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE, NULL },
     SIR(NEWYEAR_SHRINE0, NEWYEAR_SHRINE1) = { "Festival table", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE, NULL },
     SI(NEWYEAR_TABLE) = { "Fortune table", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE, NULL },
     SIR(NEWYEAR_COUNTDOWN0, NEWYEAR_COUNTDOWN1) = { "Countdown board", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE,
                                                     NULL },
-    SIR(SPORTSFAIR_BALLS_RED, SPORTSFAIR_BALLS_WHITE) = { "Ball pile", PCA_CAT_POI, 0, 0, 0, 0, 0, 0, 0, DK_NONE,
-                                                          NULL },
+    SIR(SPORTSFAIR_BALLS_RED, SPORTSFAIR_BALLS_WHITE) = { "Ball toss balls", PCA_CAT_POI, 0, 0, 0, 0, 0, 0, 0,
+                                                          DK_NONE, NULL },
     SIR(SPORTSFAIR_BASKET_RED, SPORTSFAIR_BASKET_WHITE) = { "Ball toss basket", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0,
                                                             DK_NONE, NULL },
     SIR(FISHCHECK_STAND0, FISHCHECK_STAND1) = { "Fishing tourney stand", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE,
@@ -467,12 +467,12 @@ static const WStructDef s_struct_defs[STRUCTURE_END - STRUCTURE_START] = {
     SI(KOINOBORI_WINDSOCK) = { "Carp streamer", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE, NULL },
     SI(DUMP) = { "Dump", PCA_CAT_POI, -1, 1, -1, 0, BU | BA, 0, 0, DK_NONE, NULL },
     SIR(WINDMILL0, WINDMILL4) = { "Windmill", PCA_CAT_POI, -1, 1, -1, 1, BU | BA, 0, 0, DK_NONE, NULL },
-    SI(LOTUS) = { "Lotus", PCA_CAT_POI, 0, 0, 0, 0, 0, 0, 0, DK_NONE, NULL },
+    SI(LOTUS) = { "Lotus pond", PCA_CAT_POI, 0, 0, 0, 0, 0, 0, 0, DK_NONE, NULL },
     SI(MIKANBOX) = { "Orange crate", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE, NULL },
     SI(DOUZOU) = { "Statue", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE, NULL },
     SI(TOUDAI) = { "Lighthouse", PCA_CAT_BUILDING, -1, 0, -1, 0, BU | BA, 0, 0, DK_NONE, NULL },
-    SI(GHOG) = { "Groundhog stand", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE, NULL },
-    SIR(HTABLE0, HTABLE2) = { "Harvest table", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE, NULL },
+    SI(GHOG) = { "Groundhog Day stand", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE, NULL },
+    SIR(HTABLE0, HTABLE2) = { "Harvest Festival table", PCA_CAT_POI, 0, 0, 0, 0, BA, 0, 0, DK_NONE, NULL },
     SI(TENT) = { "Camper's tent", PCA_CAT_BUILDING, -1, 1, -1, 1, BU | BA, 0, 1, DK_WALK_N, NULL },
     SI(MUSEUM) = { "Museum", PCA_CAT_BUILDING, -3, 3, -2, 2, BU | BA, 0, 3, DK_WALK_N, NULL },
     SIR(BRIDGE_A0, BRIDGE_A1) = { "Bridge", PCA_CAT_POI, 0, 0, 0, 0, 0, 0, 0, DK_NONE, NULL },
@@ -1131,7 +1131,14 @@ static int step_check(int ux, int uz, int dir4, int* reason) {
             ea0 = a->h[0]; ea1 = a->h[1]; eb0 = b->h[2]; eb1 = b->h[3];
             break;
     }
-    if (ea0 != eb0 || ea1 != eb1) {
+    if ((ea0 != eb0 || ea1 != eb1) &&
+        !((a->flags & WU_RAISED) && !(a->flags & WU_SLATE) && ea0 >= eb0 && ea1 >= eb1 && ea0 - eb0 <= 90 &&
+          ea1 - eb1 <= 90)) {
+        /* (a platform an actor raised over the ground, such as the New
+         * Year's Eve countdown board's (aCOU_set_bgOffset, 9 steps up), can
+         * be walked off: the wall along a height step only stops whoever
+         * comes from the lower side, mCoBG_SearchWallFlag turning its normal
+         * toward the lower unit) */
         *reason = (eb0 + eb1 > ea0 + ea1) ? WR_CLIFF : WR_DROP;
         return 0;
     }
@@ -1298,6 +1305,101 @@ static int room_raised(const WUnit* u) {
     return (u->h[0] - floor <= 50 && scene_has_counters()) ? 1 : 2;
 }
 
+/* The room's interior: the bounding box of the rows with at least three
+ * units at floor height. The entrance alcove in front of the door is two
+ * wide, so a starter house is rows 1-4 with the alcove below
+ * (mRmTp_SoundStepWalkSE: 4, 6 or 8 rows). Furniture stands on the floor
+ * collision and does not shrink it. 0 outdoors or with no floor found. */
+static int room_interior(int* x0, int* z0, int* x1, int* z1) {
+    s16 floor;
+    int found = 0;
+
+    if (!field_is_room()) {
+        return 0;
+    }
+    if (!room_floor(&floor)) {
+        /* on a stair ramp: the lowest flat level is the floor */
+        int any = 0;
+
+        for (int z = 0; z < UT_Z_NUM; z++) {
+            for (int x = 0; x < UT_X_NUM; x++) {
+                const WUnit* u = unit_get(x, z);
+
+                if ((u->flags & WU_VALID) && u->h[0] == u->h[1] && u->h[0] == u->h[2] && u->h[0] == u->h[3] &&
+                    (!any || u->h[0] < floor)) {
+                    floor = u->h[0];
+                    any = 1;
+                }
+            }
+        }
+        if (!any) {
+            return 0;
+        }
+    }
+    *x0 = *z0 = UT_X_NUM;
+    *x1 = *z1 = -1;
+    for (int z = 0; z < UT_Z_NUM; z++) {
+        int n = 0;
+        int lo = UT_X_NUM;
+        int hi = -1;
+
+        for (int x = 0; x < UT_X_NUM; x++) {
+            const WUnit* u = unit_get(x, z);
+
+            if (!(u->flags & WU_VALID) || u->h[0] != floor || u->h[1] != floor || u->h[2] != floor ||
+                u->h[3] != floor || fg_at(x, z) == RSV_WALL_NO) {
+                continue;
+            }
+            n++;
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+        if (n < 3) {
+            continue;
+        }
+        found = 1;
+        if (z < *z0) *z0 = z;
+        *z1 = z;
+        if (lo < *x0) *x0 = lo;
+        if (hi > *x1) *x1 = hi;
+    }
+    return found;
+}
+
+/* A room unit counted from the interior's north-west corner: "Row 3 of 4,
+ * column 2 of 4" (sizes = 1) or "Row 3, column 2"; in the entrance below it
+ * "Entrance, 1 south of row 4, column 2 of 4". 0 outdoors, with no clear
+ * interior, or for a unit elsewhere (callers keep the 16 by 16 grid). */
+int pca_world_room_pos_text(int ux, int uz, int sizes, char* out, int size) {
+    int x0;
+    int z0;
+    int x1;
+    int z1;
+
+    if (!out || size <= 0 || !world_ready() || !room_interior(&x0, &z0, &x1, &z1) || ux < x0 || ux > x1 ||
+        uz < z0 || uz > z1 + 3) {
+        return 0;
+    }
+    if (uz > z1) {
+        const WUnit* u = unit_get(ux, uz);
+
+        if (!(u->flags & WU_VALID) || room_raised(u) || fg_at(ux, uz) == RSV_WALL_NO) {
+            return 0; /* the wall below the room, not the way in */
+        }
+        if (sizes) {
+            snprintf(out, size, "Entrance, %d south of row %d, column %d of %d", uz - z1, z1 - z0 + 1, ux - x0 + 1,
+                     x1 - x0 + 1);
+        } else {
+            snprintf(out, size, "Entrance, %d south of row %d, column %d", uz - z1, z1 - z0 + 1, ux - x0 + 1);
+        }
+    } else if (sizes) {
+        snprintf(out, size, "Row %d of %d, column %d of %d", uz - z0 + 1, z1 - z0 + 1, ux - x0 + 1, x1 - x0 + 1);
+    } else {
+        snprintf(out, size, "Row %d, column %d", uz - z0 + 1, ux - x0 + 1);
+    }
+    return 1;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Public walkability API                                                    */
 /* ------------------------------------------------------------------------- */
@@ -1319,6 +1421,54 @@ int pca_world_can_step(int ux, int uz, int dir4) {
         return 0;
     }
     return step_check(ux, uz, dir4, &reason);
+}
+
+/* A step out of a unit the player stands on although it can't be stood on:
+ * the low corner of a slanted unit, such as the corners the New Year's Eve
+ * countdown board raises around itself (aCOU_set_bgOffset: a 3x2 block 90
+ * units up, its two front corner units slanted down to the ground). The
+ * neighbour must be standable with no attribute wall between, and one corner
+ * of the shared edge must be at the player's height y on both sides. */
+int pca_world_can_leave(int ux, int uz, int dir4, float y) {
+    static const int edge[4][4] = {
+        /* A-side corners, then the B-side corners they meet (NW, NE, SW, SE) */
+        { 2, 3, 0, 1 }, /* south */
+        { 1, 3, 0, 2 }, /* east */
+        { 0, 1, 2, 3 }, /* north */
+        { 0, 2, 1, 3 }, /* west */
+    };
+    const WUnit* a;
+    const WUnit* b;
+    int fa;
+    int fb;
+    int wall;
+
+    if (!world_ready() || dir4 < 0 || dir4 > 3) {
+        return 0;
+    }
+    a = unit_get(ux, uz);
+    b = unit_get(ux + s_dx4[dir4], uz + s_dz4[dir4]);
+    if (!(a->flags & WU_VALID) || !(b->flags & WU_VALID) || (b->flags & WU_BLOCKED) || room_raised(b)) {
+        return 0;
+    }
+    fa = attr_forbid(a->attr);
+    fb = attr_forbid(b->attr);
+    wall = dir4 == PCA_DIR_S   ? ((fa & FB_S) || (fb & FB_N))
+           : dir4 == PCA_DIR_E ? ((fa & FB_E) || (fb & FB_W))
+           : dir4 == PCA_DIR_N ? ((fa & FB_N) || (fb & FB_S))
+                               : ((fa & FB_W) || (fb & FB_E));
+    if (wall) {
+        return 0;
+    }
+    for (int k = 0; k < 2; k++) {
+        int ha = a->h[edge[dir4][k]];
+        int hb = b->h[edge[dir4][k + 2]];
+
+        if (ha == hb && fabsf((float)ha - y) < 12.0f) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int pca_world_field_bounds(int* ux0, int* uz0, int* ux1, int* uz1) {
@@ -1903,7 +2053,9 @@ static int museum_exhibit(int scene, int ux, int uz, char* out, int size, char* 
                 w_copy(out, size, nm[0] ? nm : "Painting");
                 w_capitalize(out);
             } else {
-                w_copy(out, size, "Empty painting frame");
+                /* numbered as the tracker lists it, so an arrival there and
+                 * this read name it the same way */
+                snprintf(out, size, "Empty frame %d", i + 1);
             }
             w_copy(hint, hsize, s_hint_north);
             return PCA_CAT_SIGN;
@@ -2059,6 +2211,15 @@ static void fossil_describe(int i, char* out, int size, char* hint, int hsize) {
         } else {
             snprintf(hint, hsize, "face %s, then press Space", face[dir]);
         }
+    } else if (pa != NULL && player_unit(&ux, &uz, &yaw) &&
+               ((dir == mRmTp_DIRECT_SOUTH || dir == mRmTp_DIRECT_NORTH) ? (uz == sz && abs(ux - sx) <= 2)
+                                                                         : (ux == sx && abs(uz - sz) <= 2))) {
+        /* already on the reading side, in front of the stand's other half:
+         * A works only within 42.5 of the talk unit, so say where to step */
+        char off[32];
+
+        pca_describe_offset(sx - ux, sz - uz, off, sizeof(off));
+        snprintf(hint, hsize, "step %s, then press Space facing %s", off, face[dir]);
     } else {
         snprintf(hint, hsize, "read from its %s side, facing %s", side[dir], face[dir]);
     }
@@ -2156,6 +2317,34 @@ static void warp_name(mActor_name_t it, char* out, int size) {
     }
 }
 
+/* "switched on" / "switched off" for a lamp or TV on room unit (ux, uz) (the
+ * pieces a tap flips, which start off when placed: aMR_GetSwitchBit), NULL
+ * for anything else or without the room's TARGET_PC accessor. */
+static const char* ftr_switch_word(int ux, int uz) {
+#ifdef aMR_PC_FTR_INFO
+    mActor_name_t ftr = RSV_NO;
+    int id = -1;
+    u16 inter = 0;
+    int on = 0;
+    int code = 0;
+
+    if (aMR_CLIP == NULL || aMR_CLIP->unitNum2ftrItemNoftrId_proc == NULL || ux < 0 || uz < 0 ||
+        ux >= UT_X_NUM || uz >= UT_Z_NUM || mFI_BkNum2UtFGTop_layer(0, 0, mCoBG_LAYER0) == NULL ||
+        !aMR_CLIP->unitNum2ftrItemNoftrId_proc(&ftr, &id, ux, uz, mCoBG_LAYER0) || !ITEM_IS_FTR(ftr) ||
+        !aMR_PcFtrInfo(id, &inter, &on, &code)) {
+        return NULL;
+    }
+    if (aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_TOGGLE) ||
+        aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_START_DISABLED)) {
+        return on ? "switched on" : "switched off";
+    }
+#else
+    (void)ux;
+    (void)uz;
+#endif
+    return NULL;
+}
+
 /* Shop goods with price, Redd's goods, lost and found, museum exhibits,
  * furniture. Returns the category or -1 when nothing room-specific is there. */
 static int describe_room(int ux, int uz, mActor_name_t it, char* out, int size, char* hint, int hsize) {
@@ -2233,10 +2422,16 @@ static int describe_room(int ux, int uz, mActor_name_t it, char* out, int size, 
     }
     if (play != NULL && play->scene_id == SCENE_NEEDLEWORK && (cat = display_stand_at(ux, uz)) >= 0) {
         display_stand_name(cat, out, size);
+        if (hint != NULL) {
+            /* A with the stand ahead (forward_ut_pos) calls Mabel over about
+             * that design (player_buy, ac_npc_needlework_schedule.c_inc:58) */
+            w_copy(hint, hsize, "press Space to ask Mabel about it");
+        }
         return PCA_CAT_ITEM;
     }
     if (room_ftr_at(ux, uz, &ftr, &anchor)) {
         mActor_name_t* top = mFI_BkNum2UtFGTop_layer(0, 0, mCoBG_LAYER1);
+        const char* sw;
         int front;
 
         if (is_fossil_dummy(ftr)) {
@@ -2248,6 +2443,19 @@ static int describe_room(int ux, int uz, mActor_name_t it, char* out, int size, 
         front = ftr_front_dir(ux, uz, ftr);
         if (front >= 0 && hint != NULL) {
             snprintf(hint, hsize, "front faces %s", s_dir_words[front]);
+        }
+        /* lit or dark is plain to see; only F and C say it (the hint), so a
+         * tap's own "Snowman lamp off" is not followed by a facing read */
+        sw = hint != NULL ? ftr_switch_word(ux, uz) : NULL;
+        if (sw != NULL) {
+            char tmp[64];
+
+            if (hint[0]) {
+                snprintf(tmp, sizeof(tmp), "%s, %s", sw, hint);
+            } else {
+                snprintf(tmp, sizeof(tmp), "%s", sw);
+            }
+            w_copy(hint, hsize, tmp);
         }
         if (top != NULL) {
             mActor_name_t on = top[uz * UT_X_NUM + ux];
@@ -2795,6 +3003,8 @@ static void mailbox_hint(int state, int idx, char* hint, int hsize) {
 
     hint[0] = '\0';
     if (house_owner(idx, nm, sizeof(nm)) != 2) {
+        /* not "blocked": it is there, it just won't open for you */
+        w_copy(hint, hsize, "not yours");
         return;
     }
     if (state == MBX_READY) {
@@ -2916,6 +3126,21 @@ static void facing_target(int ux, int uz, int dir4, float px, float pz, s16 yaw,
         }
         scoop_unit(ux, uz, px, pz, yaw, fux, fuz);
         return;
+    }
+    if (abs(qx - ux) + abs(qz - uz) == 1) {
+        /* a door entered facing north-east or north-west (the post office,
+         * the right-hand houses): its approach faces the corner between two
+         * straight units, so the 4-way facing flips between the door and the
+         * wall beside it; name the door when the unit the game looks at, 20
+         * units ahead, is that door */
+        char nm[W_NAME];
+        int kind = DK_NONE;
+
+        if (door_at(qx, qz, nm, sizeof(nm), &kind) && (kind == DK_A_NE || kind == DK_A_NW)) {
+            *fux = qx;
+            *fuz = qz;
+            return;
+        }
     }
     /* k = 0: mailbox north-west of the player (0/2 open south-east);
      * k = 1: north-east (1/3 open south-west) */
@@ -3088,6 +3313,9 @@ static void obstacle_cue(int reason, int dir4) {
 
 static int s_loc_pending = 0;
 static u32 s_loc_frame = 0;
+static int s_loc_prev_scene = -1, s_loc_prev_bx = -1, s_loc_prev_bz = -1; /* where the last play instance was */
+static int s_announce_back = 0; /* the last instance was an event announcement */
+static int s_announce_scene = -1, s_announce_bx = -1, s_announce_bz = -1; /* where the player was before it */
 static int s_acre_bx = -1, s_acre_bz = -1;
 static int s_acre_cand_bx = -1, s_acre_cand_bz = -1, s_acre_cand_count = 0;
 
@@ -3099,6 +3327,7 @@ static Uint32 s_facing_hold_until = 0;
 static Uint32 s_last_cue_ticks = 0;
 static char s_last_terrain[W_NAME];
 static int s_face_named_obj = 0; /* the last facing read named an object (hole, tree), not ground or terrain */
+static int s_ground_pending = 0; /* plain ground came into view mid-push after an object: name it on the stop */
 
 static int s_still_frames = 0;
 static Uint32 s_last_bump_ticks = 0;
@@ -3130,6 +3359,7 @@ static void reset_facing(void) {
     s_last_terrain[0] = '\0';
     s_face_suppress[0] = '\0';
     s_face_named_obj = 0;
+    s_ground_pending = 0;
     pca_channel_reset(PCA_CH_TILE);
 }
 
@@ -3157,6 +3387,31 @@ static void location_update(const PCAFrame* f) {
     s_loc_pending = 0;
     if (!scene_is_place(f->scene) || f->title_demo) {
         return;
+    }
+    if (Common_Get(event_notification_active)) {
+        /* an event's town announcement (ac_event_manager.c:2184 reloads the
+         * town around a spot of the event's choosing for the PA message,
+         * event_title_flag_on in m_play.c): the player has not moved */
+        s_announce_back = 1;
+        s_announce_scene = s_loc_prev_scene;
+        s_announce_bx = s_loc_prev_bx;
+        s_announce_bz = s_loc_prev_bz;
+        if (f->player) {
+            s_acre_bx = f->bx;
+            s_acre_bz = f->bz;
+        }
+        pca_log("WORLD location: event announcement, not announced (scene %d)", f->scene);
+        return;
+    }
+    if (s_announce_back) {
+        /* back from the announcement: only a real change of place is news */
+        s_announce_back = 0;
+        if (f->player && f->scene == s_announce_scene && f->bx == s_announce_bx && f->bz == s_announce_bz) {
+            s_acre_bx = f->bx;
+            s_acre_bz = f->bz;
+            pca_log("WORLD location: back from the event announcement, same acre");
+            return;
+        }
     }
     pca_world_location_name(buf, sizeof(buf));
     if (f->scene == SCENE_FG && f->player && pca_verbosity() >= 2) {
@@ -3241,8 +3496,12 @@ static void acre_update(const PCAFrame* f) {
  * channel holds so the faced tile is announced afresh. World updates before
  * nav, so this sees the end one frame after nav's "Arrived". */
 static void nav_end_update(const PCAFrame* f) {
+    static Uint32 s_nav_last_ticks = 0; /* the last frame the walk was still running */
     int nav = pca_nav_active();
 
+    if (nav) {
+        s_nav_last_ticks = f->ticks;
+    }
     if (s_nav_was_active && !nav) {
         pca_channel_reset(PCA_CH_TILE);
         s_last_terrain[0] = '\0';
@@ -3257,7 +3516,9 @@ static void nav_end_update(const PCAFrame* f) {
         } else {
             s_after_nav_until = 0;
         }
-        s_after_nav_t0 = f->ticks;
+        /* nav ended (and the tracker may have hinted, "Press Space to read")
+         * during that earlier frame, after this module had run */
+        s_after_nav_t0 = s_nav_last_ticks;
         s_after_nav_x = s_after_nav_z = -1;
         pca_log("WORLD auto-walk ended: facing reader reset%s", s_after_nav_until ? " (arrival)" : "");
     }
@@ -3279,6 +3540,17 @@ static int arrival_named(const char* text) {
     const char* name = pca_nav_arrival_name();
 
     return name != NULL && name[0] && w_same_word(name, text);
+}
+
+/* "Cliff edge, diagonal south-west" and "Cliff edge": the same terrain word
+ * before any ", diagonal ..." the facing reader added. */
+static int terrain_base_same(const char* a, const char* b) {
+    const char* da = strstr(a, ", diagonal ");
+    const char* db = strstr(b, ", diagonal ");
+    size_t na = da ? (size_t)(da - a) : strlen(a);
+    size_t nb = db ? (size_t)(db - b) : strlen(b);
+
+    return na > 0 && na == nb && strncmp(a, b, na) == 0;
 }
 
 /* Is the player still turning, so the faced unit (fux, fuz) is only passed
@@ -3422,10 +3694,17 @@ static void facing_update(const PCAFrame* f) {
         /* plain ground stays quiet while walking; but standing with a shovel,
          * after a hole or other object was the last thing named (the player
          * slid off a hole, turned away from it), name the ground once, so
-         * "Hole" is never the stale last word before Space digs elsewhere */
-        if (changed && s_face_named_obj && shovel_equipped() &&
-            (f->main_index == mPlayer_INDEX_WAIT ||
-             (f->main_index == mPlayer_INDEX_WALK && ((ACTOR*)f->player)->speed < 0.5f))) {
+         * "Hole" is never the stale last word before Space digs elsewhere.
+         * A change made while still pushing at speed waits for the stop (the
+         * 8-frame recheck finds it). */
+        int standing = f->main_index == mPlayer_INDEX_WAIT ||
+                       (f->main_index == mPlayer_INDEX_WALK && ((ACTOR*)f->player)->speed < 0.5f);
+
+        if (changed && s_face_named_obj && shovel_equipped() && !standing) {
+            s_ground_pending = 1;
+        }
+        if ((changed || s_ground_pending) && s_face_named_obj && shovel_equipped() && standing) {
+            s_ground_pending = 0;
             w_copy(text, sizeof(text), terrain_word(unit_get(fux, fuz), fux, fuz));
             w_capitalize(text);
             if (diag) {
@@ -3445,8 +3724,15 @@ static void facing_update(const PCAFrame* f) {
         s_face_suppress[0] = '\0';
         return;
     }
+    s_ground_pending = 0; /* something named is ahead again */
     if (d.terrainish) {
         if (strcmp(d.name, s_last_terrain) == 0) {
+            return;
+        }
+        if (diag && !mCoBG_CheckHole_OrgAttr(unit_get(fux, fuz)->attr) && terrain_base_same(d.name, s_last_terrain)) {
+            /* sliding along a cliff: "Cliff edge" then "Cliff edge, diagonal
+             * south-west" a few frames later; the shovel's diagonal only
+             * matters on ground it can dig (F still says it) */
             return;
         }
         w_copy(text, sizeof(text), d.name);
@@ -3469,6 +3755,24 @@ static void facing_update(const PCAFrame* f) {
     }
     if (s_face_suppress[0] && strcmp(key, s_face_suppress) == 0) {
         return;
+    }
+    if (!d.is_actor && pca_mech_unit_named(fux, fuz)) {
+        /* "Buried a fossil", "Placed classic chair 1 north", "Put tape deck on
+         * the classic table" was just said: no "Buried spot" / "Classic chair"
+         * after it; the key counts as said until the facing changes */
+        w_copy(s_face_suppress, sizeof(s_face_suppress), key);
+        if (d.terrainish) {
+            w_copy(s_last_terrain, sizeof(s_last_terrain), d.name);
+        }
+        s_face_named_obj = !d.terrainish;
+        facing_context(fux, fuz, &d);
+        pca_log("WORLD facing read skipped, mech named it: %s", text);
+        return;
+    }
+    if (after_nav && d.hint[0] && strcmp(text, d.name) != 0 && pca_tracker_hinted_since(s_after_nav_t0)) {
+        /* the tracker's "Press Space to read" after this walk already said
+         * how, whatever it called the target: no second press hint */
+        w_copy(text, sizeof(text), d.name);
     }
     if (after_nav && d.hint[0] && strcmp(text, d.name) != 0 && arrival_named(d.name)) {
         if (pca_tracker_lining_up()) {
@@ -3587,7 +3891,9 @@ static void unit_details(int ux, int uz, const WDesc* d, char* out, int size) {
     }
     /* the same position words as Alt+G */
     if (field_is_room()) {
-        snprintf(tmp, sizeof(tmp), "Column %d, row %d", (ux & 15) + 1, (uz & 15) + 1);
+        if (!pca_world_room_pos_text(ux, uz, 0, tmp, sizeof(tmp))) {
+            snprintf(tmp, sizeof(tmp), "Column %d, row %d", (ux & 15) + 1, (uz & 15) + 1);
+        }
     } else {
         snprintf(tmp, sizeof(tmp), "Tile %d, %d", ux, uz);
     }
@@ -3938,9 +4244,30 @@ static int act_location(const PCAFrame* f) {
     return 1;
 }
 
+/* Eight-way compass word for yaw (0 = south, 0x4000 = east), the tracker's
+ * and mech's words for a casting or shovel facing. */
+static const char* yaw_word8(s16 yaw) {
+    static const char* const names[8] = { "south", "south-east", "east", "north-east",
+                                          "north", "north-west", "west", "south-west" };
+    return names[(((u16)yaw + 0x1000) >> 13) & 7];
+}
+
+/* A rod, net or shovel in hand: its use follows the exact facing (a cast or
+ * swing goes diagonally, the shovel picks diagonal units), so Alt+G says
+ * the facing in eight directions, as the tracker's casting spot does. */
+static int tool_in_hand(void) {
+    Private_c* pr = Common_Get(now_private);
+    u16 eq = pr != NULL ? pr->equipment : EMPTY_NO;
+
+    return eq == ITM_ROD || eq == ITM_GOLDEN_ROD || eq == ITM_NET || eq == ITM_GOLDEN_NET || eq == ITM_SHOVEL ||
+           eq == ITM_GOLDEN_SHOVEL;
+}
+
 static int act_coords(void) {
     char buf[200];
     char acre[24];
+    char pos[96];
+    GAME_PLAY* play = cur_play();
     int ux;
     int uz;
     s16 yaw;
@@ -3948,16 +4275,32 @@ static int act_coords(void) {
     if (!world_ready()) {
         return 0;
     }
+    if (play != NULL && (g_pca.title_demo || !scene_is_place(play->scene_id))) {
+        /* the title screen's demo town has an actor, but it is not you: say
+         * where you are, as G does */
+        pca_world_location_name(buf, sizeof(buf));
+        if (!buf[0]) {
+            return act_not_here();
+        }
+        pca_say(buf, PCA_F_INTERRUPT | PCA_F_USER);
+        pca_set_context_text(buf);
+        return 1;
+    }
     if (!player_unit(&ux, &uz, &yaw)) {
         return act_not_here();
     }
     if (field_is_room()) {
-        snprintf(buf, sizeof(buf), "Column %d, row %d, facing %s", (ux & 15) + 1, (uz & 15) + 1,
-                 s_dir_words[yaw_dir4(yaw)]);
+        /* rows and columns of the room's interior, with its size */
+        if (pca_world_room_pos_text(ux, uz, 1, pos, sizeof(pos))) {
+            snprintf(buf, sizeof(buf), "%s, facing %s", pos, s_dir_words[yaw_dir4(yaw)]);
+        } else {
+            snprintf(buf, sizeof(buf), "Column %d, row %d, facing %s", (ux & 15) + 1, (uz & 15) + 1,
+                     s_dir_words[yaw_dir4(yaw)]);
+        }
     } else {
         pca_world_acre_label(ux >> 4, uz >> 4, acre, sizeof(acre));
         snprintf(buf, sizeof(buf), "Acre %s, column %d, row %d. Tile %d, %d, facing %s", acre, (ux & 15) + 1,
-                 (uz & 15) + 1, ux, uz, s_dir_words[yaw_dir4(yaw)]);
+                 (uz & 15) + 1, ux, uz, tool_in_hand() ? yaw_word8(yaw) : s_dir_words[yaw_dir4(yaw)]);
     }
     pca_say(buf, PCA_F_INTERRUPT | PCA_F_USER);
     pca_set_context_text(buf);
@@ -3980,6 +4323,8 @@ void pca_world_init(void) {
     s_gen = 1;
     s_gen_field = NULL;
     s_loc_pending = 0;
+    s_loc_prev_scene = s_loc_prev_bx = s_loc_prev_bz = -1;
+    s_announce_back = 0;
     s_acre_bx = s_acre_bz = -1;
     s_acre_cand_count = 0;
     s_facing_hold_until = 0;
@@ -3999,6 +4344,9 @@ void pca_world_update(const PCAFrame* f) {
     if (f->game_changed) {
         cache_invalidate_all();
         reset_facing();
+        s_loc_prev_scene = f->prev_scene;
+        s_loc_prev_bx = s_acre_bx;
+        s_loc_prev_bz = s_acre_bz;
         s_acre_bx = s_acre_bz = -1;
         s_acre_cand_count = 0;
         s_still_frames = 0;
