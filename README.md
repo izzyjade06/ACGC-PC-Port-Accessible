@@ -8,9 +8,11 @@ This repository does not contain any game assets or assembly whatsoever. An exis
 
 Supported versions: GAFE01_00: Rev 0 (USA)
 
-**Blind and low-vision players:** this port is fully playable with a screen reader (NVDA, JAWS, or Windows
-voices; Speech Dispatcher on Linux), with sound cues, an object tracker, auto-walk and optional 3D headphone
-audio. See [ACCESSIBILITY.md](ACCESSIBILITY.md).
+**Blind and low-vision players:** this port is built to be fully playable with a screen reader (NVDA, JAWS,
+or Windows voices; Speech Dispatcher on Linux), with sound cues, an object tracker, auto-walk and optional 3D
+headphone audio. See [ACCESSIBILITY.md](ACCESSIBILITY.md). So far it has been tested with automated
+playthroughs, not yet a full playthrough by a blind player, so reports of anything that doesn't speak or
+can't be reached are very welcome.
 
 ## Quick Start (Pre-built Release)
 
@@ -197,7 +199,8 @@ This project would not be possible without the work of the [ACreTeam](https://gi
 
 ## AI Notice
 
-AI tools such as Claude were used in this project (PC port code only).
+AI tools such as Claude were used in this project. The accessibility layer (`pc/src/pc_access_*` and
+`docs/accessibility/`) was written primarily by Claude Code, directed and tested by izzyjade06.
 
 ## FAQ
 
