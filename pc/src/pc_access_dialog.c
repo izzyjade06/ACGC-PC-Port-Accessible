@@ -69,6 +69,7 @@ void pca_text_pad_key(char* out, int size, u16 button);
 #define DLG_EDGE_REPEAT_MS 600      /* gap while a direction is held against the edge */
 #define DLG_SUB_MAX (PLAYER_NUM + 2) /* symbol-only names: town, players, current player */
 #define DLG_SUB_SPOKEN 160
+#define DLG_MSG_MIKO_OTHER_SIDE 0x1916 /* Katrina's New Year table, "talk to me from the other side" */
 
 typedef struct {
     int s, e;                       /* byte range [s, e) of the segment text */
@@ -821,9 +822,11 @@ static void speaker_name(const mMsg_Window_c* w, char* out, int size) {
     }
     pca_text_from_game(out, size, raw, len, PCA_TXT_TRIM | PCA_TXT_SKIP_CODES);
     normalize_spaces(out);
-    /* the ghost's "??????" nameplate: punctuation is often not spoken */
+    /* the ghost's "??????" nameplate until he gives his name (only he has
+     * one, mNpc_GetNpcWorldName): punctuation is often not spoken, and the
+     * tracker calls him Ghost too */
     if (out[0] && strspn(out, "?") == strlen(out)) {
-        snprintf(out, size, "Unknown");
+        snprintf(out, size, "Ghost");
     }
 }
 
@@ -895,6 +898,16 @@ static void choice_selected(const mChoice_c* ch, char* out, int size) {
     }
 }
 
+/* What a page leaves to sight, said after it. Katrina answers only from
+ * within 33.75 degrees of her facing, and she always turns back to face
+ * south-east (ac_ev_miko_move.c_inc aEMK_actor_move, aEMK_talk_end_chk). */
+static const char* page_hint(int msg_no) {
+    if (msg_no == DLG_MSG_MIKO_OTHER_SIDE) {
+        return "Stand south-east of Katrina, facing north-west, and talk again.";
+    }
+    return NULL;
+}
+
 /* Full description for C: speaker, page, options and selection. */
 static void build_context(mMsg_Window_c* w, const PCADlgSegInfo* si, char* out, int size) {
     char page[PC_ACCESS_SPEECH_MAX];
@@ -918,6 +931,7 @@ static void build_context(mMsg_Window_c* w, const PCADlgSegInfo* si, char* out, 
     if (len > size - 1) {
         len = size - 1;
     }
+    append_text(out, size, &len, " ", page_hint(w->msg_data ? w->msg_data->msg_no : -1));
     if ((ch->main_index == mChoice_MAIN_APPEAR || ch->main_index == mChoice_MAIN_NORMAL) && choice_count(ch) > 0) {
         char opts[PC_ACCESS_SPEECH_MAX - 16]; /* leaves room for "Choices: ." in buf */
         char sel[DLG_OPT_MAX + 16];
@@ -999,6 +1013,10 @@ static void speak_page(mMsg_Window_c* w, const PCADlgSegInfo* si, const char* bo
         copy_clip(full + pl, (int)sizeof(full) - pl, spoken);
     } else {
         copy_clip(full, sizeof(full), spoken);
+    }
+    {
+        int fl = (int)strlen(full);
+        append_text(full, sizeof(full), &fl, " ", page_hint(s.msg_no));
     }
     snprintf(s_last_text, sizeof(s_last_text), "%s", body);
 

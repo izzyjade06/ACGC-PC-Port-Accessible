@@ -44,6 +44,8 @@
 #include "m_collision_bg.h"
 #include "m_scene_table.h"
 #include "m_submenu.h"
+#include "m_demo.h"
+#include "m_mail.h"
 #include "sys_math.h"
 #include "ac_my_room.h"
 #include "ac_my_indoor.h"
@@ -131,13 +133,46 @@ typedef struct {
     int ut_x, ut_z, count;
 } MechDrop;
 
+/* A change to the pockets, clothes or letters made outside menus (gifts_update). */
+enum { GIFT_GOT, GIFT_SWAP, GIFT_CLOTH, GIFT_LETTER };
+
+typedef struct {
+    u8 kind;
+    u8 trick;             /* a Halloween trick (the trick demo order / the prank pose) */
+    u8 present;           /* wrapped (mPr_ITEM_COND_PRESENT): what is inside stays hidden */
+    u8 omikuji;           /* letter: Katrina's fortune slip */
+    u16 old_item, item;
+    Uint32 ticks;
+    Uint32 since;         /* pages shown from here on count as naming it */
+} MechGiftEv;
+
+#define GIFT_Q 8
+
+/* Pockets, clothes and letters outside menus (gifts, rewards, tricks). */
+typedef struct {
+    int valid;
+    const void* priv;     /* the Private_c the snapshot belongs to */
+    u16 pockets[mPr_POCKETS_SLOT_COUNT];
+    u16 cloth, cloth_idx;
+    u16 equip;
+    u8 mail_used[mPr_INVENTORY_MAIL_COUNT];
+    Uint32 quiet_until;   /* a change just after a menu closed is the menu's */
+    Uint32 settle;        /* last change, or last frame a message, choice or menu was up */
+    int n;
+    MechGiftEv ev[GIFT_Q];
+} MechGifts;
+
+#define DLG_RING 8
+#define NAMED_RING 8
+
 typedef struct {
     int prev_idx;
 
-    /* fishing: facing at the last cast; F asked for the cast hint */
+    /* fishing: facing at the last cast; F asked for the cast hint; species hooked */
     s16 cast_yaw;
     int cast_yaw_valid;
     int cast_hint_pending;
+    int hooked_type;      /* aGYO_TYPE_* of the fish hooked on this cast, -1 none */
 
     /* bugs */
     int bug_key[aINS_ACTOR_NUM];        /* type + 1 of each slot last frame (0 = empty) */
@@ -157,7 +192,7 @@ typedef struct {
     int slowdown_level;   /* 0 quiet, 1 "slow down" said, 2 "stop" said (until slowdown_next) */
     int slowdown_tip_given;
     Uint32 bug_said_ticks;              /* in-range line spoken: warnings soon after queue behind it */
-    int bug_shake_warned[aINS_ACTOR_NUM];/* "Space would shake the tree" spoken this approach */
+    int bug_shake_warned[aINS_ACTOR_NUM];/* "one more step touches the trunk" spoken this approach */
     Uint32 net_miss_ticks;              /* "Missed" spoken */
 
     /* shovel */
@@ -167,13 +202,30 @@ typedef struct {
     int hole_pending;
     int putin_ux, putin_uz;   /* hole being filled with an item (Bury / Plant) */
     u16 putin_item;
+    u16 putin_hole;           /* the hole's FG (a shining spot grows a money tree) */
     int putin_pending;
 
-    /* planting from the pockets without a hole */
+    /* planting or dropping from the pockets: the 3x3 round the player (outdoors the field,
+     * in a player room the floor and what stands on furniture) */
     u16 plant_snap[9];
+    u16 plant_snap1[9];
     int plant_cx, plant_cz;
+    int plant_indoors;
     int plant_snap_valid;
     Uint32 plant_watch_until;
+
+    /* units whose content mech just named: the facing reader skips them (pca_mech_unit_named) */
+    int named_ux[NAMED_RING], named_uz[NAMED_RING];
+    Uint32 named_until[NAMED_RING];
+    int named_next;
+
+    /* gifts and tricks */
+    MechGifts gifts;
+    char dlg_ring[DLG_RING][256];       /* recent dialogue pages: did they name the item? */
+    Uint32 dlg_ticks[DLG_RING];
+    int dlg_next;
+    int conv_open;                      /* a message window was up last frame */
+    Uint32 conv_start;                  /* ticks the last one opened, 0 none yet */
 
     /* equipment outside menus (PC D-pad tool keys) */
     int equip_valid;
@@ -402,6 +454,30 @@ static u32 money_value(u16 item) {
 static bg_item_common_c* bg_common(void) {
     bIT_Clip_c* clip = Common_Get(clip).bg_item_clip;
     return clip != NULL ? clip->bg_item_common_p : NULL;
+}
+
+/* Mech named what is on this unit ("Placed classic chair 1 north", "Buried a fossil"): for a
+ * few seconds the facing reader leaves that unit alone (pca_mech_unit_named). */
+static void named_unit(int ux, int uz) {
+    int i = S.named_next % NAMED_RING;
+
+    S.named_ux[i] = ux;
+    S.named_uz[i] = uz;
+    S.named_until[i] = g_pca.ticks + 3000;
+    if (S.named_until[i] == 0) {
+        S.named_until[i] = 1;
+    }
+    S.named_next = (i + 1) % NAMED_RING;
+}
+
+int pca_mech_unit_named(int ux, int uz) {
+    for (int i = 0; i < NAMED_RING; i++) {
+        if (S.named_until[i] != 0 && S.named_ux[i] == ux && S.named_uz[i] == uz &&
+            (Sint32)(g_pca.ticks - S.named_until[i]) < 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -836,7 +912,11 @@ static void fish_update(const PCAFrame* f, GAME_PLAY* play) {
     if (uki->gyo_command == 2) {
         fish_assists(f, uki, gy);
         if (!F->hooked && (uki->status == aUKI_STATUS_VIB || (uki->gyo_status >= 4 && uki->gyo_status <= 7))) {
+            const aGYO_CTRL_ACTOR* c = fish_from_child(gy, uki->child_actor);
+
             F->hooked = 1;
+            /* the slot is gone by the time "Let it go" releases it: remember the species */
+            S.hooked_type = c != NULL ? c->gyo_type : -1;
             pca_say("Hooked!", PCA_F_INTERRUPT);
             pca_log("MECH fish hooked (struggle %d ticks)", uki->frame_timer);
         }
@@ -1046,49 +1126,35 @@ static int ins_player_on_good_side(const PCAFrame* f, const aINS_INSECT_ACTOR* i
     return d >= -0x4000 && d <= 0x4000;
 }
 
-/* A fresh A press here shakes a tree instead of readying the net: a collideable tree
- * among the 8 neighbours, its centre under 1 tile away, level within 10 and within 45
- * degrees of the facing (Player_actor_Get_shake_tree_position_and_itemNo,
- * m_player_common.c_inc:6158-6240; it outranks ready_net). Read-only. */
-static int shake_tree_ahead(const PCAFrame* f, int* tux, int* tuz) {
-    int best = 0x2000; /* 45 degrees */
-    int found = 0;
+/* Touching a trunk scares the tree's bug. Every frame, in any state but SHAKE_TREE, the game
+ * gives a little shake to a collideable tree whose centre is under 1 tile from the player,
+ * level within 10 and within 45 degrees of the facing (Player_actor_check_little_shake_tree,
+ * m_player_common.c_inc:6366, through Get_shake_tree_position_and_itemNo), and a bug on it
+ * jumps to full patience and flees (ac_ins_semi.c:198, ac_ins_kabuto.c:165). Holding the net
+ * does not help. The middle of the next tile, 1 tile from the centre, is safe and in net reach.
+ * 1 when the player faces the bug's tree from 1 to 1.5 tiles out: the next step would touch it.
+ * Read-only. */
+static int trunk_next_step(const PCAFrame* f, const ACTOR* bug) {
+    int ux = (int)(bug->world.position.x / UNIT_F);
+    int uz = (int)(bug->world.position.z / UNIT_F);
+    mActor_name_t* fg = mFI_UtNum2UtFG(ux, uz);
+    xyz_t c;
+    float ox, oz, d2;
 
-    for (int dz = -1; dz <= 1; dz++) {
-        for (int dx = -1; dx <= 1; dx++) {
-            int ux = f->ux + dx;
-            int uz = f->uz + dz;
-            mActor_name_t* fg;
-            xyz_t c;
-            float ox, oz;
-            int ang;
-
-            if ((dx == 0 && dz == 0) || ux < 0 || uz < 0) {
-                continue;
-            }
-            fg = mFI_UtNum2UtFG(ux, uz);
-            if (fg == NULL || !IS_ITEM_COLLIDEABLE_TREE(*fg)) {
-                continue;
-            }
-            c.x = ux * UNIT_F + UNIT_F / 2.0f;
-            c.y = 0.0f;
-            c.z = uz * UNIT_F + UNIT_F / 2.0f;
-            ox = c.x - f->px;
-            oz = c.z - f->pz;
-            if (ox * ox + oz * oz >= UNIT_F * UNIT_F ||
-                fabsf(mCoBG_GetBgY_OnlyCenter_FromWpos2(c, 0.0f) - f->py) > 10.0f) {
-                continue;
-            }
-            ang = abs((s16)(yaw_to(f->px, f->pz, c.x, c.z) - f->yaw));
-            if (ang < best) {
-                best = ang;
-                *tux = ux;
-                *tuz = uz;
-                found = 1;
-            }
-        }
+    if (fg == NULL || !IS_ITEM_COLLIDEABLE_TREE(*fg)) {
+        return 0;
     }
-    return found;
+    c.x = ux * UNIT_F + UNIT_F / 2.0f;
+    c.y = 0.0f;
+    c.z = uz * UNIT_F + UNIT_F / 2.0f;
+    ox = c.x - f->px;
+    oz = c.z - f->pz;
+    d2 = ox * ox + oz * oz;
+    if (d2 < UNIT_F * UNIT_F || d2 >= (1.5f * UNIT_F) * (1.5f * UNIT_F) ||
+        fabsf(mCoBG_GetBgY_OnlyCenter_FromWpos2(c, 0.0f) - f->py) > 10.0f) {
+        return 0;
+    }
+    return abs((s16)(yaw_to(f->px, f->pz, c.x, c.z) - f->yaw)) < 0x2000;
 }
 
 static int player_catching_bug(int idx) {
@@ -1162,6 +1228,14 @@ static void bug_nervous(const PCAFrame* f, int slot, const aINS_INSECT_ACTOR* in
     S.pat_ref = pat;
     S.pat_ref_ticks = f->ticks;
 
+    /* an auto-walk drops ambient speech: a warning now would go unheard and use up the
+     * one-time tip (and the walk is not the player's own pace to correct) */
+    if (pca_ambient_paused()) {
+        if (rate > 25.0f && pat >= 20.0f) {
+            pca_log("MECH bug nervous during a walk (not spoken): patience %.0f rate %.0f/s", pat, rate);
+        }
+        return;
+    }
     if ((Sint32)(f->ticks - S.slowdown_next) >= 0) {
         S.slowdown_level = 0;
     }
@@ -1285,7 +1359,7 @@ static void bugs_update(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
             S.bug_next_beacon = f->ticks + 700;
         }
         if (best_d <= 4.0f * UNIT_F) {
-            int said = 0;
+            int said = 0, trunk = 0;
 
             /* an auto-walk pauses ambient speech (it would be dropped): wait for it */
             if (!S.bug_announced[best] && !pca_ambient_paused()) {
@@ -1324,27 +1398,34 @@ static void bugs_update(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
                     said = 1;
                 }
             }
-            /* right at the trunk a fresh press shakes the tree and scares the bug; holding
-             * the net first skips that check. Once per approach. */
+            /* touching the trunk scares a tree bug at once, so the warning has to come a step
+             * before (trunk_next_step), on the right side only. Once per approach. */
             if (ins_facing_matters(ins)) {
-                int tux = 0, tuz = 0;
-                int bux = (int)(a->world.position.x / UNIT_F);
-                int buz = (int)(a->world.position.z / UNIT_F);
-
                 if (best_d > 2.5f * UNIT_F) {
                     S.bug_shake_warned[best] = 0;
-                } else if (!said && !S.bug_shake_warned[best] && f->main_index != mPlayer_INDEX_READY_NET &&
-                           f->main_index != mPlayer_INDEX_READY_WALK_NET && shake_tree_ahead(f, &tux, &tuz) &&
-                           abs(tux - bux) <= 1 && abs(tuz - buz) <= 1) {
+                } else if (!said && !S.bug_shake_warned[best] && !pca_ambient_paused() &&
+                           ins_player_on_good_side(f, ins) && trunk_next_step(f, a)) {
+                    /* still walking in: even creeping, the trunk is a few frames away, so the
+                     * alert sounds at once and the line starts with what to do */
+                    int moving = player_moving(f->main_index);
+
+                    if (moving) {
+                        pc_access_cue(PC_ACCESS_CUE_ALERT, 0.0f);
+                    }
                     /* queued, not interrupting, right after the species line */
-                    pca_sayf(f->ticks - S.bug_said_ticks < 3000 ? PCA_F_AMBIENT : PCA_F_AMBIENT | PCA_F_INTERRUPT,
-                             "Too close: %s here shakes the tree. Step back, hold %s, then creep in", a_key(),
-                             a_key());
+                    pca_say(moving ? "Stop. Swing from here: one more step touches the trunk and scares it"
+                                   : "Close enough. Swing from here: one more step touches the trunk and scares it",
+                            f->ticks - S.bug_said_ticks < 3000 && !moving ? PCA_F_AMBIENT
+                                                                          : PCA_F_AMBIENT | PCA_F_INTERRUPT);
                     S.bug_shake_warned[best] = 1;
-                    pca_log("MECH bug %d: shake-tree warning", best);
+                    pca_log("MECH bug %d: trunk warning (%s)", best, moving ? "moving" : "standing");
+                    trunk = 1;
                 }
             }
-            bug_nervous(f, best, ins);
+            /* not on the frame of the trunk warning: a "Stop" there would cut it off */
+            if (!trunk) {
+                bug_nervous(f, best, ins);
+            }
         } else {
             S.pat_slot = -1;
         }
@@ -2029,6 +2110,47 @@ static void scoop_where(const PCAFrame* f, int ux, int uz, char* out, int size) 
     pca_describe_offset(ux - f->ux, uz - f->uz, out, size);
 }
 
+/* Why the shovel bounced off a unit holding nothing the world module names
+ * (mPlib_Check_scoop_after, m_player_lib.c:3134-3320): ground far above the player (the
+ * column test: a cliff); ground that takes no hole (mCoBG_CheckHole: the grass along cliffs
+ * and some paths looks like any other); otherwise a wall between the player and the spot (the
+ * game's line check), for a diagonal spot often a tree or rock on one of the two units beside
+ * it. Read-only. */
+static void reflect_reason(const PCAFrame* f, const xyz_t* p, int ux, int uz, char* out, int size) {
+    char t[64];
+
+    if (p->y - f->py > 20.0f) {
+        snprintf(out, size, "cliff");
+        return;
+    }
+    if (!mCoBG_CheckHole(*p)) {
+        pca_world_terrain_name(ux, uz, t, sizeof(t));
+        if (!t[0] || strstr(t, "grass") || strstr(t, "dirt") || strstr(t, "sand") || strstr(t, "soil")) {
+            snprintf(out, size, "hard ground");
+        } else {
+            snprintf(out, size, "%s", t);
+        }
+        return;
+    }
+    if (ux != f->ux && uz != f->uz) {
+        const int sx[2] = { ux, f->ux };
+        const int sz[2] = { f->uz, uz };
+
+        for (int k = 0; k < 2; k++) {
+            char nm[96];
+            int cat = pca_world_describe_unit(sx[k], sz[k], nm, sizeof(nm));
+
+            if (nm[0] && (cat == PCA_CAT_TREE || cat == PCA_CAT_ROCK || cat == PCA_CAT_SIGN ||
+                          cat == PCA_CAT_BUILDING || cat == PCA_CAT_DOOR || cat == PCA_CAT_POI)) {
+                decapitalize(nm);
+                snprintf(out, size, "%.80s in the way", nm);
+                return;
+            }
+        }
+    }
+    snprintf(out, size, "something in the way");
+}
+
 /* First frame of a shovel action: what the press did (mPlib_Check_scoop_after picked it). */
 static void scoop_begin(const PCAFrame* f, PLAYER_ACTOR* pl, int idx) {
     char nm[96], where[64];
@@ -2048,11 +2170,16 @@ static void scoop_begin(const PCAFrame* f, PLAYER_ACTOR* pl, int idx) {
                 decapitalize(nm);
                 pca_sayf(SCOOP_SAY, "Removed %s%s%s, leaving a hole", nm[0] ? nm : "a plant", where[0] ? " " : "",
                          where);
-            } else if (where[0]) {
-                /* the facing reader names the hole straight ahead itself */
-                pca_sayf(SCOOP_SAY, "Dug a hole %s", where);
-            } else if (!g_pc_settings.access_facing_read) {
-                pca_say("Dug a hole", SCOOP_SAY);
+            } else {
+                /* the facing reader names the hole itself once it opens ("Hole, diagonal
+                 * north-east"): it reads the shovel's target, diagonals included */
+                int sx = -1, sz = -1;
+                int read = g_pc_settings.access_facing_read && scoop_unit_of((ACTOR*)pl, &sx, &sz) && sx == ux &&
+                           sz == uz;
+
+                if (!read) {
+                    pca_sayf(SCOOP_SAY, "Dug a hole%s%s", where[0] ? " " : "", where);
+                }
             }
             pca_log("MECH dig at %d,%d item 0x%04X", ux, uz, item);
             break;
@@ -2074,15 +2201,11 @@ static void scoop_begin(const PCAFrame* f, PLAYER_ACTOR* pl, int idx) {
             } else if (hit != NULL && hit->id == mAc_PROFILE_BALL) {
                 pca_say("Hit the ball", SCOOP_SAY);
             } else {
-                /* trees, rocks and buildings by name; stone, wood or bridges by terrain;
-                 * ground well above the player is a cliff (the column test) */
+                /* trees, rocks and buildings by name; otherwise why plain-looking ground
+                 * bounced (reflect_reason) */
                 pca_world_describe_unit(ux, uz, nm, sizeof(nm));
                 if (!nm[0]) {
-                    if (p->y - f->py > 20.0f) {
-                        snprintf(nm, sizeof(nm), "cliff");
-                    } else {
-                        pca_world_terrain_name(ux, uz, nm, sizeof(nm));
-                    }
+                    reflect_reason(f, p, ux, uz, nm, sizeof(nm));
                 }
                 decapitalize(nm);
                 if (where[0]) {
@@ -2113,44 +2236,83 @@ static void scoop_begin(const PCAFrame* f, PLAYER_ACTOR* pl, int idx) {
             unit_of_pos(&pl->main_data.get_scoop.target_pos, &S.hole_ux, &S.hole_uz);
             S.hole_pending = 1;
             break;
-        case mPlayer_INDEX_PUTIN_SCOOP:
+        case mPlayer_INDEX_PUTIN_SCOOP: {
+            mActor_name_t* hole;
+
             unit_of_pos(&pl->main_data.putin_scoop.target_pos, &S.putin_ux, &S.putin_uz);
+            hole = mFI_UtNum2UtFG(S.putin_ux, S.putin_uz);
+            S.putin_hole = hole != NULL ? *hole : EMPTY_NO;
             S.putin_item = pl->main_data.putin_scoop.item;
             S.putin_pending = 1;
             S.plant_watch_until = 0; /* reported here, not by the planting watch */
             break;
+        }
         default:
             break;
     }
 }
 
-/* Items a hole turns into a plant (bIT_common_bury_after, bg_item_common.c_inc:588-650):
- * fruit grows a fruit tree, bags and saplings are planted. */
-static int bury_plants(u16 item) {
-    return item == ITM_FOOD_APPLE || item == ITM_FOOD_CHERRY || item == ITM_FOOD_PEAR || item == ITM_FOOD_PEACH ||
-           item == ITM_FOOD_ORANGE || item == ITM_FOOD_COCONUT || item == ITM_SAPLING || item == ITM_CEDAR_SAPLING ||
-           (item >= ITM_WHITE_PANSY_BAG && item <= ITM_YELLOW_TULIP_BAG);
+/* What a hole grows from the item put in (bIT_common_bury_after, bg_item_common.c_inc:588-650),
+ * named the way the facing reader names the plant: fruit a fruit tree sapling, money or a
+ * shovel in a shining spot a sapling, bags their flower, saplings themselves. 0 when the item
+ * is just buried. */
+static int bury_plant_name(u16 item, u16 hole, char* out, int size) {
+    static const struct { u16 item; const char* name; } fruit[] = {
+        { ITM_FOOD_APPLE, "an apple sapling" },  { ITM_FOOD_CHERRY, "a cherry sapling" },
+        { ITM_FOOD_PEAR, "a pear sapling" },     { ITM_FOOD_PEACH, "a peach sapling" },
+        { ITM_FOOD_ORANGE, "an orange sapling" }, { ITM_FOOD_COCONUT, "a palm sapling" },
+    };
+    char nm[64];
+    int n;
+
+    for (int i = 0; i < (int)(sizeof(fruit) / sizeof(fruit[0])); i++) {
+        if (item == fruit[i].item) {
+            snprintf(out, size, "%s", fruit[i].name);
+            return 1;
+        }
+    }
+    if (hole == HOLE_SHINE && (money_value(item) != 0 || item == ITM_SHOVEL)) {
+        /* a money tree only with the spoiler setting (world's tree_name says so too) */
+        snprintf(out, size, item == ITM_SHOVEL ? "a golden sapling" : "a sapling");
+        return 1;
+    }
+    if (item >= ITM_WHITE_PANSY_BAG && item <= ITM_YELLOW_TULIP_BAG) {
+        /* "white pansy bag" -> "a white pansy" */
+        pca_text_item_name(nm, sizeof(nm), item);
+        n = (int)strlen(nm);
+        if (n > 4 && strcmp(nm + n - 4, " bag") == 0) {
+            nm[n - 4] = '\0';
+            snprintf(out, size, "%s %s", strchr("aeiou", nm[0]) != NULL ? "an" : "a", nm);
+        } else {
+            snprintf(out, size, "%s", nm[0] ? nm : "flowers");
+        }
+        return 1;
+    }
+    if (item == ITM_SAPLING || item == ITM_CEDAR_SAPLING) {
+        pca_text_item_name_article(out, size, item);
+        return out[0] != '\0';
+    }
+    return 0;
 }
 
-/* Bury / Plant into a hole finished: the hole now holds a plant or a buried item. */
+/* Bury / Plant into a hole finished. The hole turns into the plant or the buried spot a few
+ * frames later, so the result is worked out from the item rather than read back. */
 static void putin_end(const PCAFrame* f) {
     char nm[96], where[64];
-    int cat;
 
     if (!S.putin_pending) {
         return;
     }
     S.putin_pending = 0;
     scoop_where(f, S.putin_ux, S.putin_uz, where, sizeof(where));
-    cat = pca_world_describe_unit(S.putin_ux, S.putin_uz, nm, sizeof(nm));
-    if ((cat == PCA_CAT_FLOWER || cat == PCA_CAT_TREE) && nm[0]) {
-        decapitalize(nm);
+    if (bury_plant_name(S.putin_item, S.putin_hole, nm, sizeof(nm))) {
         pca_sayf(SCOOP_SAY, "Planted %s%s%s", nm, where[0] ? " " : "", where);
     } else {
         pca_text_item_name_article(nm, sizeof(nm), S.putin_item);
-        pca_sayf(SCOOP_SAY, "%s %s%s%s", bury_plants(S.putin_item) ? "Planted" : "Buried", nm[0] ? nm : "it",
-                 where[0] ? " " : "", where);
+        pca_sayf(SCOOP_SAY, "Buried %s%s%s", nm[0] ? nm : "it", where[0] ? " " : "", where);
     }
+    /* the facing reader would follow with "Cherry sapling" or "Buried spot" */
+    named_unit(S.putin_ux, S.putin_uz);
 }
 
 /* Per frame: knockback onto another unit, and where the hole is after the show pose. */
@@ -2198,13 +2360,73 @@ static int planted_fg(u16 it) {
     return (it >= FLOWER_PANSIES0 && it <= FLOWER_TULIP2) || it == TREE_SAPLING || it == CEDAR_TREE_SAPLING;
 }
 
+static int ftr_unit_name(int ux, int uz, int layer, char* out, int size, int* id);
+
+/* FG item of a unit for the drop watch: outdoors the field (layer 0 only); in a room layer 0
+ * (the floor) or 1 (on top of furniture), room units. RSV_NO when there is none. */
+static u16 watch_fg(int indoors, int ux, int uz, int layer) {
+    mActor_name_t* fg;
+
+    if (!indoors) {
+        if (layer != mCoBG_LAYER0) {
+            return RSV_NO;
+        }
+        fg = mFI_UtNum2UtFG(ux, uz);
+        return fg != NULL ? *fg : RSV_NO;
+    }
+    if (ux < 0 || uz < 0 || ux >= UT_X_NUM || uz >= UT_Z_NUM) {
+        return RSV_NO;
+    }
+    fg = mFI_BkNum2UtFGTop_layer(0, 0, layer);
+    return fg != NULL ? fg[uz * UT_X_NUM + ux] : RSV_NO;
+}
+
+/* The unit of the watched 3x3 that gained what the closed menu planted or dropped, -1 if none
+ * yet. *layer: 1 when it stands on furniture (rooms). Outdoors a flower or sapling, or an item
+ * on a unit that was empty; in a player room an item (furniture is reported when it is built,
+ * ftr_place_report). */
+static int plant_watch_find(int* layer, u16* item) {
+    for (int i = 0; i < 9; i++) {
+        int ux = S.plant_cx + i % 3 - 1;
+        int uz = S.plant_cz + i / 3 - 1;
+
+        for (int l = mCoBG_LAYER0; l <= (S.plant_indoors ? mCoBG_LAYER1 : mCoBG_LAYER0); l++) {
+            u16 snap = l == mCoBG_LAYER0 ? S.plant_snap[i] : S.plant_snap1[i];
+            u16 it = watch_fg(S.plant_indoors, ux, uz, l);
+
+            if (it == snap) {
+                continue;
+            }
+            if (S.plant_indoors) {
+                if (snap != EMPTY_NO || ITEM_NAME_GET_TYPE(it) != NAME_TYPE_ITEM1) {
+                    continue;
+                }
+            } else if (!planted_fg(it) && (snap != EMPTY_NO || it == EMPTY_NO || it == RSV_NO ||
+                                           (it >= HOLE_START && it <= HOLE_END) || it == HOLE_SHINE)) {
+                continue;
+            }
+            *layer = l;
+            *item = it;
+            return i;
+        }
+    }
+    return -1;
+}
+
 /* Plant or drop from the pockets (mTG_plant_proc / mTG_exchange_proc / Drop, through
  * mTG_search_put_pos2): the game puts it at the player's feet, or the first free unit
  * round them (diagonals too, never stone). Snapshot the 3x3 while the menu is open;
  * after it closes, say where a flower, sapling or dropped item appeared. A drop marks
- * the unit RSV_NO at once and writes the item when it lands (bIT_actor_player_drop_entry). */
+ * the unit RSV_NO at once and writes the item when it lands (bIT_actor_player_drop_entry).
+ * In a player room an item that is not furniture is thrown the same way by the shop goods
+ * actor (mTG_room_put_proc, Shop_Goods_Actor_player_drop_entry): onto a table ahead (layer 1)
+ * when there is room on it, else onto the floor round the player. */
 static void plant_watch_update(const PCAFrame* f) {
-    if (f->indoors) {
+    int room = f->indoors && Common_Get(field_type) == mFI_FIELDTYPE2_PLAYER_ROOM;
+    int i, layer = mCoBG_LAYER0;
+    u16 it = EMPTY_NO;
+
+    if (f->indoors && !room) {
         S.plant_snap_valid = 0;
         S.plant_watch_until = 0;
         return;
@@ -2212,12 +2434,13 @@ static void plant_watch_update(const PCAFrame* f) {
     if (f->menu_open) {
         /* as the menu opened: the plant may land while it is still closing */
         if (!S.plant_snap_valid) {
-            for (int i = 0; i < 9; i++) {
-                mActor_name_t* fg = mFI_UtNum2UtFG(f->ux + i % 3 - 1, f->uz + i / 3 - 1);
-                S.plant_snap[i] = fg != NULL ? *fg : RSV_NO;
+            for (i = 0; i < 9; i++) {
+                S.plant_snap[i] = watch_fg(room, f->ux + i % 3 - 1, f->uz + i / 3 - 1, mCoBG_LAYER0);
+                S.plant_snap1[i] = watch_fg(room, f->ux + i % 3 - 1, f->uz + i / 3 - 1, mCoBG_LAYER1);
             }
             S.plant_cx = f->ux;
             S.plant_cz = f->uz;
+            S.plant_indoors = room;
             S.plant_snap_valid = 1;
         }
         S.plant_watch_until = 0;
@@ -2233,28 +2456,24 @@ static void plant_watch_update(const PCAFrame* f) {
     if (S.plant_watch_until == 0) {
         return;
     }
-    if ((Sint32)(f->ticks - S.plant_watch_until) >= 0) {
+    if ((Sint32)(f->ticks - S.plant_watch_until) >= 0 || S.plant_indoors != room) {
         S.plant_watch_until = 0;
         return;
     }
-    for (int i = 0; i < 9; i++) {
+    i = plant_watch_find(&layer, &it);
+    if (i >= 0) {
         int ux = S.plant_cx + i % 3 - 1;
         int uz = S.plant_cz + i / 3 - 1;
-        mActor_name_t* fg = mFI_UtNum2UtFG(ux, uz);
-        char nm[96], off[64];
-        int plant, cat;
+        int plant = !room && planted_fg(it);
+        char nm[96], off[64], base[64];
+        int cat = PCA_CAT_NONE;
 
-        if (fg == NULL || *fg == S.plant_snap[i]) {
-            continue;
+        nm[0] = '\0';
+        if (!room) {
+            cat = pca_world_describe_unit(ux, uz, nm, sizeof(nm));
         }
-        plant = planted_fg(*fg);
-        if (!plant && (S.plant_snap[i] != EMPTY_NO || *fg == EMPTY_NO || *fg == RSV_NO ||
-                       (*fg >= HOLE_START && *fg <= HOLE_END) || *fg == HOLE_SHINE)) {
-            continue;
-        }
-        cat = pca_world_describe_unit(ux, uz, nm, sizeof(nm));
         if (cat == PCA_CAT_NONE || !nm[0]) {
-            pca_text_item_name(nm, sizeof(nm), *fg);
+            pca_text_item_name(nm, sizeof(nm), it);
         }
         if (ux == f->ux && uz == f->uz) {
             snprintf(off, sizeof(off), "at your feet");
@@ -2268,13 +2487,16 @@ static void plant_watch_update(const PCAFrame* f) {
         } else if (cat == PCA_CAT_SIGN) {
             decapitalize(nm);
             pca_sayf(PCA_F_USER, "Put up %s, %s", nm[0] ? nm : "the sign", off);
+        } else if (layer == mCoBG_LAYER1 && ftr_unit_name(ux, uz, mCoBG_LAYER0, base, sizeof(base), NULL)) {
+            /* the same words as a piece put on a table (ftr_place_report) */
+            pca_sayf(PCA_F_USER, "Put %s on the %s %s", nm[0] ? nm : "it", base, off);
         } else {
             capitalize(nm);
             pca_sayf(PCA_F_USER, "%s landed %s", nm[0] ? nm : "It", off);
         }
-        pca_log("MECH %s 0x%04X at %d,%d", plant ? "planted" : "dropped", *fg, ux, uz);
+        pca_log("MECH %s 0x%04X at %d,%d layer %d", plant ? "planted" : "dropped", it, ux, uz, layer);
+        named_unit(ux, uz);
         S.plant_watch_until = 0;
-        break;
     }
 }
 
@@ -2378,6 +2600,297 @@ static void equip_update(const PCAFrame* f, GAME_PLAY* play) {
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* Gifts, rewards and tricks: pockets, clothes and letters outside menus      */
+/* ------------------------------------------------------------------------- */
+
+/* NPCs put things in the pockets without a line naming them: Tortimer's gifts, Jack's reward
+ * and Jingle's present (aNPC_DEMO_GIVE_ITEM, mPr_SetFreePossessionItem), and Katrina's
+ * fortune slip, which goes straight into the letters (ac_ev_miko_move.c_inc aEMK_talk_give).
+ * Halloween tricks swap a pocket item for a jack-o'-lantern or jack-in-the-box, or change the
+ * clothes (ac_halloween_npc_talk.c_inc aHWN_get_trick_type / aHWN_trick_chg_cloth_talk_proc;
+ * ac_ev_pumpkin_talk.c_inc for Jack). Menus name their own changes, and the player's own
+ * pickups, catches, digs and tool keys are left out. A change is held until the conversation
+ * is over, then said unless a dialogue page around it named the item itself ("This tiki
+ * shirt is just for you", "Just 10 turnips?"). Losses are never said: what the player gave
+ * away went through the give menu. */
+
+/* The player's own actions that fill the pockets (not gifts). */
+static int own_pocket_state(int idx) {
+    switch (idx) {
+        case mPlayer_INDEX_PICKUP:
+        case mPlayer_INDEX_PICKUP_JUMP:
+        case mPlayer_INDEX_PICKUP_FURNITURE:
+        case mPlayer_INDEX_PICKUP_EXCHANGE:
+        case mPlayer_INDEX_PULL_NET:
+        case mPlayer_INDEX_NOTICE_NET:
+        case mPlayer_INDEX_NOTICE_ROD:
+        case mPlayer_INDEX_GET_SCOOP:
+        case mPlayer_INDEX_PUTIN_SCOOP:
+        case mPlayer_INDEX_TAKEOUT_ITEM:
+        case mPlayer_INDEX_PUTIN_ITEM:
+        case mPlayer_INDEX_RELEASE_CREATURE:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* The last dialogue pages, to tell whether the game named the item itself. */
+static void dlg_ring_update(const PCAFrame* f) {
+    const char* t = pca_dialog_last_text();
+    int last = (S.dlg_next + DLG_RING - 1) % DLG_RING;
+
+    if (t == NULL || t[0] == '\0' || strncmp(t, S.dlg_ring[last], sizeof(S.dlg_ring[0]) - 1) == 0) {
+        return;
+    }
+    snprintf(S.dlg_ring[S.dlg_next], sizeof(S.dlg_ring[0]), "%s", t);
+    S.dlg_ticks[S.dlg_next] = f->ticks;
+    S.dlg_next = (S.dlg_next + 1) % DLG_RING;
+}
+
+static int lower_ascii(int c) {
+    return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c;
+}
+
+static int contains_nocase(const char* hay, const char* needle) {
+    size_t n = strlen(needle);
+
+    if (n == 0) {
+        return 0;
+    }
+    for (; *hay; hay++) {
+        size_t i = 0;
+
+        while (i < n && hay[i] && lower_ascii((unsigned char)hay[i]) == lower_ascii((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == n) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Did a dialogue page shown since `since` name it? */
+static int dlg_named(const char* name, Uint32 since) {
+    for (int i = 0; i < DLG_RING; i++) {
+        if (S.dlg_ring[i][0] && (Sint32)(S.dlg_ticks[i] - since) >= 0 && contains_nocase(S.dlg_ring[i], name)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void gifts_snap(MechGifts* G, const Private_c* priv) {
+    G->priv = priv;
+    memcpy(G->pockets, priv->inventory.pockets, sizeof(G->pockets));
+    G->cloth = priv->cloth.item;
+    G->cloth_idx = priv->cloth.idx;
+    G->equip = priv->equipment;
+    for (int i = 0; i < mPr_INVENTORY_MAIL_COUNT; i++) {
+        /* mMl_check_not_used_mail: an empty letter slot has font 0xFF */
+        G->mail_used[i] = priv->mail[i].content.font != 0xFF;
+    }
+    G->valid = 1;
+}
+
+static void gifts_add(const PCAFrame* f, int kind, u16 old_item, u16 item, int present, int trick, int omikuji) {
+    MechGifts* G = &S.gifts;
+    MechGiftEv* e;
+
+    pca_log("MECH gift seen: kind %d 0x%04X -> 0x%04X%s%s", kind, old_item, item, present ? " wrapped" : "",
+            trick ? " trick" : "");
+    if (G->n >= GIFT_Q) {
+        return;
+    }
+    e = &G->ev[G->n++];
+    e->kind = (u8)kind;
+    e->trick = trick != 0;
+    e->present = present != 0;
+    e->omikuji = omikuji != 0;
+    e->old_item = old_item;
+    e->item = item;
+    e->ticks = f->ticks;
+    /* the whole conversation so far (Redd names the painting half a minute before it is
+     * handed over; the window may close for the hand-over), and 20 s before it */
+    e->since = (S.conv_start != 0 && (Sint32)(f->ticks - S.conv_start) < 120000 ? S.conv_start : f->ticks) - 20000;
+}
+
+/* "a, b and c" */
+static void join_names(char* out, int size, char names[][96], int n) {
+    int len = 0;
+
+    out[0] = '\0';
+    for (int i = 0; i < n && len < size - 1; i++) {
+        len += snprintf(out + len, size - len, "%s%s", i == 0 ? "" : (i == n - 1 ? " and " : ", "), names[i]);
+    }
+}
+
+/* Appends one sentence to buf. */
+static void gift_sentence(char* buf, int size, int* len, const char* text) {
+    if (*len < size - 1) {
+        *len += snprintf(buf + *len, size - *len, "%s%s", *len > 0 ? ". " : "", text);
+    }
+}
+
+/* The conversation is over: say what changed and was not named. */
+static void gifts_say(void) {
+    MechGifts* G = &S.gifts;
+    char names[GIFT_Q][96];
+    char buf[640], line[448], list[400], nm[96], old[96], art[96];
+    int len = 0, ngot = 0, nlet = 0, omikuji = 0, trick = 0;
+
+    buf[0] = '\0';
+    for (int i = 0; i < G->n; i++) {
+        const MechGiftEv* e = &G->ev[i];
+
+        if (e->kind != GIFT_GOT) {
+            continue;
+        }
+        if (e->present) {
+            /* the contents stay a surprise, as in the pockets */
+            if (!dlg_named("present", e->since)) {
+                snprintf(names[ngot++], sizeof(names[0]), "a wrapped present");
+            }
+            continue;
+        }
+        pca_text_item_name(nm, sizeof(nm), e->item);
+        if (nm[0] && !dlg_named(nm, e->since)) {
+            pca_text_item_name_article(names[ngot++], sizeof(names[0]), e->item);
+        }
+    }
+    if (ngot > 0) {
+        join_names(list, sizeof(list), names, ngot);
+        snprintf(line, sizeof(line), "Got %s", list);
+        gift_sentence(buf, sizeof(buf), &len, line);
+    }
+    for (int i = 0; i < G->n; i++) {
+        const MechGiftEv* e = &G->ev[i];
+
+        if (e->kind == GIFT_SWAP || e->kind == GIFT_CLOTH) {
+            pca_text_item_name(nm, sizeof(nm), e->item);
+            if (!nm[0] || dlg_named(nm, e->since)) {
+                continue;
+            }
+            pca_text_item_name_article(art, sizeof(art), e->item);
+            if (e->kind == GIFT_SWAP) {
+                pca_text_item_name(old, sizeof(old), e->old_item);
+                snprintf(line, sizeof(line), "%sYour %s became %s", e->trick && !trick ? "Tricked! " : "",
+                         old[0] ? old : "item", art);
+            } else {
+                snprintf(line, sizeof(line), "%sYour clothes changed to %s", e->trick && !trick ? "Tricked! " : "",
+                         art);
+            }
+            trick |= e->trick;
+            gift_sentence(buf, sizeof(buf), &len, line);
+        } else if (e->kind == GIFT_LETTER) {
+            if (e->omikuji) {
+                omikuji += !dlg_named("fortune slip", e->since);
+            } else {
+                nlet += !dlg_named("letter", e->since);
+            }
+        }
+    }
+    if (omikuji > 0) {
+        gift_sentence(buf, sizeof(buf), &len, "Got a fortune slip, in your letters");
+    }
+    if (nlet > 0) {
+        snprintf(line, sizeof(line), nlet == 1 ? "Got a letter, in your letters" : "Got %d letters, in your letters",
+                 nlet);
+        gift_sentence(buf, sizeof(buf), &len, line);
+    }
+    G->n = 0;
+    if (len > 0) {
+        /* queued behind the last page of the conversation */
+        pca_say(buf, 0);
+        pca_log("MECH gift: %s", buf);
+    }
+}
+
+/* Per frame: compare the pockets, clothes and letters with the last frame. */
+static void gifts_update(const PCAFrame* f, PLAYER_ACTOR* pl) {
+    MechGifts* G = &S.gifts;
+    Private_c* priv = Common_Get(now_private);
+
+    dlg_ring_update(f);
+    if (f->msg_open && !S.conv_open) {
+        S.conv_start = f->ticks ? f->ticks : 1;
+    }
+    S.conv_open = f->msg_open;
+    if (priv == NULL) {
+        G->valid = 0;
+        G->n = 0;
+        return;
+    }
+    if (f->paused) {
+        return;
+    }
+    if (!G->valid || G->priv != priv) {
+        gifts_snap(G, priv);
+        G->n = 0;
+        return;
+    }
+    /* still in the conversation: talking, handing over or being handed something (the
+     * window can close for the hand-over), or the prank pose */
+    if (f->menu_open || f->msg_open || f->choice_open || f->main_index == mPlayer_INDEX_TALK ||
+        (f->main_index >= mPlayer_INDEX_RECIEVE_WAIT && f->main_index <= mPlayer_INDEX_GIVE_WAIT) ||
+        f->main_index == mPlayer_INDEX_CHANGE_CLOTH) {
+        G->settle = f->ticks;
+    }
+    if (f->menu_open || f->fading) {
+        /* menus say what they change; a scene wipe is no gift, and the scene change after
+         * it would drop what is still waiting to be said */
+        if (f->fading && G->n > 0) {
+            gifts_say();
+        }
+        gifts_snap(G, priv);
+        G->quiet_until = f->ticks + 400;
+        return;
+    }
+    if (priv->equipment != G->equip || own_pocket_state(f->main_index) || own_pocket_state(S.prev_idx) ||
+        (Sint32)(f->ticks - G->quiet_until) < 0) {
+        /* the tool keys swap the equipment with a pocket in one go (TrySwitchToolSlot) */
+        gifts_snap(G, priv);
+        return;
+    }
+
+    for (int i = 0; i < mPr_POCKETS_SLOT_COUNT; i++) {
+        u16 was = G->pockets[i];
+        u16 now = priv->inventory.pockets[i];
+
+        if (now == was || now == EMPTY_NO) {
+            continue;
+        }
+        if (was == EMPTY_NO) {
+            gifts_add(f, GIFT_GOT, was, now,
+                      mPr_GET_ITEM_COND(priv->inventory.item_conditions, i) == mPr_ITEM_COND_PRESENT, 0, 0);
+        } else {
+            /* the trick sets the player's demo order 0xFD (trick pose) with the swap */
+            gifts_add(f, GIFT_SWAP, was, now, 0, mDemo_Get_OrderValue(mDemo_ORDER_PLAYER, 0) == 0xFD, 0);
+        }
+        G->settle = f->ticks;
+    }
+    if (priv->cloth.item != G->cloth || priv->cloth.idx != G->cloth_idx) {
+        /* a trick dresses the player in the prank pose (try_on FALSE: mPlayer_ANIM_ITAZURA1) */
+        gifts_add(f, GIFT_CLOTH, G->cloth, priv->cloth.item, 0,
+                  f->main_index == mPlayer_INDEX_CHANGE_CLOTH && pl->animation0_idx == mPlayer_ANIM_ITAZURA1, 0);
+        G->settle = f->ticks;
+    }
+    for (int i = 0; i < mPr_INVENTORY_MAIL_COUNT; i++) {
+        if (!G->mail_used[i] && priv->mail[i].content.font != 0xFF) {
+            gifts_add(f, GIFT_LETTER, EMPTY_NO, EMPTY_NO, 0, 0,
+                      priv->mail[i].content.mail_type == mMl_TYPE_OMIKUJI);
+            G->settle = f->ticks;
+        }
+    }
+    gifts_snap(G, priv);
+
+    if (G->n > 0 && (Sint32)(f->ticks - G->settle) >= 500) {
+        gifts_say();
+    }
+}
+
 /* "Let it go" with full pockets (NOTICE_ROD / NOTICE_NET choice -> RELEASE_CREATURE):
  * no text follows in the game. From the pockets screen the menu says it instead. */
 static void release_said(GAME_PLAY* play, PLAYER_ACTOR* pl) {
@@ -2385,12 +2898,14 @@ static void release_said(GAME_PLAY* play, PLAYER_ACTOR* pl) {
     char name[64];
 
     name[0] = '\0';
-    if (who != NULL && pl->main_data.release_creature.type == mPlayer_CREATURE_GYOEI) {
+    if (pl->main_data.release_creature.type == mPlayer_CREATURE_GYOEI) {
         GYOEI_ACTOR* gy = (GYOEI_ACTOR*)find_actor(play, mAc_PROFILE_GYOEI, ACTOR_PART_CONTROL);
         const aGYO_CTRL_ACTOR* c = fish_from_child(gy, who);
+        /* the caught fish's slot is usually cleared by now: the species seen at the hook */
+        int type = c != NULL ? c->gyo_type : S.hooked_type;
 
-        if (c != NULL && c->gyo_type >= 0 && c->gyo_type < aGYO_TYPE_NUM) {
-            pca_text_item_name(name, sizeof(name), (u16)(ITM_FISH_START + c->gyo_type));
+        if (type >= 0 && type < aGYO_TYPE_NUM) {
+            pca_text_item_name(name, sizeof(name), (u16)(ITM_FISH_START + type));
         }
     } else if (who != NULL && pl->main_data.release_creature.type == mPlayer_CREATURE_INSECT) {
         aINS_CTRL_ACTOR* ctrl = (aINS_CTRL_ACTOR*)find_actor(play, mAc_PROFILE_INSECT, ACTOR_PART_CONTROL);
@@ -2461,6 +2976,7 @@ static void player_edges(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
         case mPlayer_INDEX_CAST_ROD:
             S.cast_yaw = f->yaw;
             S.cast_yaw_valid = 1;
+            S.hooked_type = -1;
             break;
         case mPlayer_INDEX_COLLECT_ROD:
             /* empty line reeled in. RELAX_ROD turned the player after the drifting bobber
@@ -2622,6 +3138,7 @@ typedef struct {
     int failed;            /* a "can't" was spoken this session */
     int last_move;         /* direction of the previous move this session, -1 none */
     int a_released;        /* A let go at some point this session: a later press is not a grab */
+    int answered;          /* a menu, message or demo answered the press this session (diary calendar) */
     s16 switch_timer;      /* my_room->switch_timer on the last frame of the session */
     int prev_push_bubu;
     int prev_pull_bubu;
@@ -2883,6 +3400,7 @@ static void ftr_begin(const PCAFrame* f, PLAYER_ACTOR* pl, MY_ROOM_ACTOR* mr) {
     F->failed = 0;
     F->last_move = -1;
     F->a_released = 0;
+    F->answered = 0;
     F->switch_timer = mr->switch_timer;
     F->tap_id1 = -1;
     F->tap_until = 0;
@@ -2909,39 +3427,53 @@ static void ftr_grab_text(char* out, int size, int full) {
     snprintf(out, size, "Grabbed %s. %s pushes, %s pulls, %s or %s turns it", F->name, push, pull, s1, s2);
 }
 
-/* What an unanswered tap did. Toggles (lamps, TVs, radios) give no other feedback;
- * storage and music players only answer from the front (ac_my_room_move.c_inc:1085-1150).
- * With the room's TARGET_PC accessor (aMR_PC_FTR_INFO) a toggle says on or off and a
- * side tap on storage says so; without it the kind is private to the room actor, so a
- * side tap is reported as "tapped": a lamp still switches, a wardrobe does nothing. */
+/* What an unanswered tap did (the release branch of aMR_ManageMoveBottun,
+ * ac_my_room_move.c_inc:1043-1175). Storage, music players and the aerobics radio only
+ * answer from the front; lamps, TVs, model houses, gyroids and the radio flip on or off
+ * with no message; every other piece also flips its switch, which only matters to pieces
+ * with code of their own (fans, metronomes, gongs): a table or a box has none, so nothing
+ * happens. With the room's TARGET_PC accessor (aMR_PC_FTR_INFO) the kind is known; without
+ * it the kind is private to the room actor, so the tap is only reported as used or tapped. */
 static void ftr_tap_report(void) {
     MechFtr* F = &s_ftr;
 
 #ifdef aMR_PC_FTR_INFO
     {
         u16 inter = 0;
-        int on = 0;
+        int on = 0, code = 0;
+        int front = F->tap_contact_dir == aMR_CONTACT_DIR_FRONT;
 
-        if (F->tap_id >= 0 && aMR_PcFtrInfo(F->tap_id, &inter, &on)) {
+        if (F->tap_id >= 0 && aMR_PcFtrInfo(F->tap_id, &inter, &on, &code)) {
             if (aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_TOGGLE) ||
-                aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_START_DISABLED)) {
-                char nm[64];
+                aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_START_DISABLED) ||
+                aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_HANIWA) ||
+                (front && aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_RADIO_AEROBICS))) {
+                char nm[sizeof(F->tap_name)];
 
-                snprintf(nm, sizeof(nm), "%s", F->tap_name);
+                memcpy(nm, F->tap_name, sizeof(nm));
+                nm[sizeof(nm) - 1] = '\0';
                 capitalize(nm);
                 pca_sayf(MR_SAY, "%s %s", nm, on ? "on" : "off");
                 pca_log("MECH furniture switched '%s' %d", F->tap_name, on);
                 return;
             }
-            if (F->tap_contact_dir != aMR_CONTACT_DIR_FRONT &&
-                (aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_DRAWERS) ||
-                 aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_WARDROBE) ||
-                 aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_CLOSET) ||
-                 aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_MUSIC_DISK))) {
-                pca_sayf(MR_SAY, "Tapped %s from the %s; it only opens from the front", F->tap_name,
+            if (!front && (aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_DRAWERS) ||
+                           aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_WARDROBE) ||
+                           aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_CLOSET) ||
+                           aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_MUSIC_DISK) ||
+                           aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_RADIO_AEROBICS))) {
+                pca_sayf(MR_SAY, "Tapped %s from the %s; it only works from the front", F->tap_name,
                          F->tap_contact_dir == aMR_CONTACT_DIR_BACK ? "back" : "side");
                 return;
             }
+            if (!code) {
+                pca_sayf(MR_SAY, "Tapped %s; nothing happens", F->tap_name);
+                pca_log("MECH furniture tapped '%s' (no effect)", F->tap_name);
+                return;
+            }
+            pca_sayf(MR_SAY, "Used %s", F->tap_name);
+            pca_log("MECH furniture used '%s' (side %d)", F->tap_name, F->tap_contact_dir);
+            return;
         }
     }
 #endif
@@ -2966,9 +3498,9 @@ static void ftr_tap_report(void) {
 static int ftr_layer1_takes_tap(int id, int dir) {
 #ifdef aMR_PC_FTR_INFO
     u16 inter = 0;
-    int on = 0;
+    int on = 0, code = 0;
 
-    if (dir != aMR_CONTACT_DIR_FRONT && aMR_PcFtrInfo(id, &inter, &on) &&
+    if (dir != aMR_CONTACT_DIR_FRONT && aMR_PcFtrInfo(id, &inter, &on, &code) &&
         (aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_DRAWERS) ||
          aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_WARDROBE) ||
          aFTR_CHECK_INTERACTION(inter, aFTR_INTERACTION_TYPE_CLOSET) ||
@@ -3077,6 +3609,8 @@ static int ftr_place_report(const MechPlace* P) {
                 if (pass == 0) {
                     int d = (ux - P->ux) * (ux - P->ux) + (uz - P->uz) * (uz - P->uz);
 
+                    /* the facing reader would name the piece again on whichever unit is ahead */
+                    named_unit(ux, uz);
                     n++;
                     if (ux == ax && uz == az) {
                         ahead = 1;
@@ -3165,9 +3699,11 @@ static void ftr_update(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
             /* storage tapped from the front: HOLD -> OPEN_FURNITURE (judge result 6/7/8) */
             pca_sayf(MR_SAY, "Opened %s", F->name);
             pca_log("MECH furniture opened '%s'", F->name);
-        } else if (!F->grabbed && !F->failed && F->switch_timer < MR_GRAB_FRAMES) {
+        } else if (!F->grabbed && !F->failed && !F->answered && F->switch_timer < MR_GRAB_FRAMES) {
             /* a tap: the game used it on release (aMR_ManageMoveBottun release branch),
-             * on a piece on top of the table first */
+             * on a piece on top of the table first. Not when a menu, message or demo
+             * answered it during the session: the diary's calendar keeps the player in HOLD
+             * until it closes, so the session only ends after that answer is gone */
             F->tap_until = f->ticks + MR_TAP_WAIT_MS;
             if (F->tap_until == 0) {
                 F->tap_until = 1;
@@ -3269,6 +3805,12 @@ static void ftr_update(const PCAFrame* f, GAME_PLAY* play, PLAYER_ACTOR* pl) {
     if (F->active) {
         int a_held = f->game != NULL && (f->game->pads[0].now.button & BUTTON_A) != 0;
         int st = mr->state;
+
+        if (play->submenu.menu_type != mSM_OVL_NONE || play->submenu.process_status != mSM_PROCESS_WAIT ||
+            f->menu_open || f->msg_open || f->nes_active || mr->demo_flag || mr->force_open_demo_flag ||
+            mr->msg_type != MR_MSG_NONE || mr->requested_msg_type != MR_MSG_NONE) {
+            F->answered = 1;
+        }
 
         /* tap or grab is the timer on the frame A comes up (music players and the NES set it
          * to 14 there). After that frame the room forces it to 14 (A up, state 0) while the
@@ -3473,14 +4015,15 @@ static MY_INDOOR_ACTOR* my_indoor_get(GAME_PLAY* play) {
     return mi;
 }
 
-/* "classic wall", "your own design". The wallpaper item is ITM_WALL00 + wall_num and the
- * carpet ITM_CARPET00 + floor_num (aMI_ChangeWall / aMI_ChangeCarpet, ac_my_indoor.c:790-857). */
+/* "classic wall", "your design Rose". The wallpaper item is ITM_WALL00 + wall_num and the
+ * carpet ITM_CARPET00 + floor_num (aMI_ChangeWall / aMI_ChangeCarpet, ac_my_indoor.c:790-857);
+ * a design is named from the room owner's designs (pca_text_room_design_name). */
 static void decor_name(char* out, int size, int wall, int num, int orig) {
     u16 item = (u16)((wall ? ITM_WALL00 : ITM_CARPET00) + num);
 
     out[0] = '\0';
     if (orig || (wall ? WALL_IS_MY_ORIG(num) : FLOOR_IS_MY_ORIG(num))) {
-        snprintf(out, size, "your own design");
+        pca_text_room_design_name(out, size, wall, num);
         return;
     }
     if (num >= 0 && (wall ? ITEM_IS_WALL(item) : ITEM_IS_CARPET(item))) {
@@ -3697,13 +4240,13 @@ static int mech_help(const PCAFrame* f, int tap) {
                  "%sBug net. %s Every step makes a bug more nervous; standing still calms it. Hold %s to ready the "
                  "net, a soft tick, keep holding it and walk to creep closer, then release %s to swing. A "
                  "repeating beep points to the nearest bug within 8 tiles. Tree bugs must be caught from the side "
-                 "they face, usually south. Right at a trunk a fresh %s press shakes the tree and scares the bug: "
-                 "start holding %s a step or two away, creep in, then release.",
+                 "they face, usually south. Touching a trunk shakes the tree and scares its bug, even with the net "
+                 "held: stop on the tile next to the trunk, where I say stop or close enough, and swing from there.",
                  ready,
                  slow_walk_available() ? "Approach slowly: hold Right Shift while you walk, and stand still when I "
                                          "warn you."
                                        : "Approach in short steps, and stand still when I warn you.",
-                 a, a, a, a);
+                 a, a);
     } else if ((idx >= mPlayer_INDEX_DIG_SCOOP && idx <= mPlayer_INDEX_PUTIN_SCOOP) || e == ITM_SHOVEL ||
                e == ITM_GOLDEN_SHOVEL) {
         snprintf(buf, sizeof(buf),
@@ -3744,6 +4287,7 @@ static void mech_reset_scene(void) {
     memset(&S, 0, sizeof(S));
     S.slowdown_tip_given = tip;
     S.prev_idx = -1;
+    S.hooked_type = -1;
     S.bug_target = -1;
     S.pat_slot = -1;
     S.bal_action = -1;
@@ -3797,6 +4341,7 @@ void pca_mech_update(const PCAFrame* f) {
 
     bees_update(f, play);
     player_edges(f, play, pl);
+    gifts_update(f, pl);
     equip_update(f, play);
     shovel_update(f, pl);
     plant_watch_update(f);

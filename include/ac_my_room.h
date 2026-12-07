@@ -314,6 +314,12 @@ extern int aMR_RadioBgmNow(void);
 extern void aMR_ThrowItem_FurnitureLock(void);
 extern void aMR_ThrowItem_FurnitureUnlock(void);
 
+#ifdef TARGET_PC
+/* Read-only furniture state for the accessibility layer (pc_access_mech.c). */
+#define aMR_PC_FTR_INFO 1
+extern int aMR_PcFtrInfo(int ftr_id, u16* interaction_type, int* switch_on, int* has_code);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

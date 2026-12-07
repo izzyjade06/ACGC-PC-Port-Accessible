@@ -227,6 +227,10 @@ const char* pca_text_char_utf8(u8 c);   /* single glyph as UTF-8 ("" for blank) 
 const char* pca_text_char_name(u8 c);   /* spoken name for spelling: "space", "heart", "capital A" */
 void pca_text_item_name(char* out, int size, u16 item);          /* "apple", "" for empty */
 void pca_text_item_name_article(char* out, int size, u16 item);  /* "an apple" */
+/* Own-design wallpaper (wall=1) or carpet in the current room, from its
+ * wall_num / floor_num: "your design Rose" ("the design Rose" in another
+ * player's room), "your own design" when there is no name. */
+void pca_text_room_design_name(char* out, int size, int wall, int num);
 void pca_text_npc_name(char* out, int size, struct actor_s* npc);/* villager / special NPC name */
 void pca_text_npc_name_id(char* out, int size, u16 npc_id);
 void pca_text_player_name(char* out, int size);
@@ -279,6 +283,15 @@ const char* pca_scene_name(int scene);
 /* 0 when WARP unit item `it` leads nowhere real (the basement door every
  * house's door data lists, where no stairs were built); 1 otherwise. */
 int  pca_world_warp_present(u16 it);
+/* Indoors: a unit counted from the room interior's north-west corner, "Row 3
+ * of 4, column 2 of 4" (sizes=1) or "Row 3, column 2", "Entrance, 1 south of
+ * row 4, ..." in the doorway. 0 outdoors or when the room has no clear
+ * interior (callers fall back to the 16 by 16 grid). */
+int  pca_world_room_pos_text(int ux, int uz, int sizes, char* out, int size);
+/* Step from a unit the player stands on although it can't be stood on (the
+ * low corner of a slanted unit) to its neighbour in dir4: one corner of the
+ * shared edge at the player's height y on both sides (nav's start unit). */
+int  pca_world_can_leave(int ux, int uz, int dir4, float y);
 
 /* ------------------------------------------------------------------------- */
 /* nav: pathfinding / movement (pc_access_nav.c)                             */
@@ -298,6 +311,13 @@ int  pca_nav_walk_to(int ux, int uz, int adjacent, const char* label);
 /* Walk onto a unit (adjacent=0), then turn to face yaw (0 = south, 0x4000 =
  * east) before "Arrived": a fishing spot, where the cast lands ahead. */
 int  pca_nav_walk_to_facing(int ux, int uz, s16 yaw, const char* label);
+/* As pca_nav_walk_to, but a route of at most quiet_len steps starts without
+ * "Walking to X" (a short re-plan after the target moved: only "Arrived"). */
+int  pca_nav_walk_to_quiet(int ux, int uz, int adjacent, const char* label, int quiet_len);
+/* The next walk started keeps out of world radius r around (x, z) where a
+ * detour allows (a tree bug's trunk, whose stress grows with every step taken
+ * near it, ac_insect_move.c_inc). Only that walk; r <= 0 clears it. */
+void pca_nav_avoid_next(float x, float z, float r);
 void pca_nav_cancel(const char* reason);   /* NULL = silent */
 int  pca_nav_active(void);
 /* Walking distance in tiles from the player (-1 unreachable); uses a cached flood fill. */
@@ -330,6 +350,10 @@ void pca_tracker_invalidate(void);          /* rescan next frame (scene change, 
 int  pca_tracker_lining_up(void);
 /* 1 when the tracker said a "Press Space ..." line at or after ticks t. */
 int  pca_tracker_hinted_since(Uint32 t);
+/* nav asks this right before "Arrived[, X]": 1 when the tracker says what
+ * happened instead this same frame (the bug flew off, the character moved
+ * or is walked to again), so nav stays quiet. */
+int  pca_tracker_arrival_quiet(void);
 
 /* ------------------------------------------------------------------------- */
 /* mech (pc_access_mech.c)                                                   */
@@ -350,6 +374,13 @@ int  pca_mech_cast_predict(float x, float y, float z, s16 yaw, char* out, int si
 /* The unit a shovel press would act on (the game's pick of the 8 neighbours by angle,
  * so it can be diagonal). 0 when no shovel is in hand or not outdoors. */
 int  pca_mech_scoop_unit(int* ux, int* uz);
+/* 1 for 3 s after mech itself named what is now on unit (ux, uz) (field units
+ * outdoors, room units indoors): "Buried a fossil", "Planted a cherry sapling",
+ * "Placed classic chair 1 north" (every unit of the piece), "Put college rule on
+ * the classic table", "Axe landed 1 west". The facing reader should skip its own
+ * automatic read of that unit then ("Buried spot", "Classic chair"), keeping the
+ * key as said so it does not come later. */
+int  pca_mech_unit_named(int ux, int uz);
 
 /* ------------------------------------------------------------------------- */
 /* hooks called from game / PC code                                          */

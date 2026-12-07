@@ -792,6 +792,34 @@ void pca_text_item_name_article(char* out, int size, u16 item) {
     }
 }
 
+void pca_text_room_design_name(char* out, int size, int wall, int num) {
+    char design[64];
+    int idx, room, pl;
+    mActor_name_t field_id;
+
+    if (!out || size <= 0) {
+        return;
+    }
+    out_str(out, size, "your own design");
+    if (g_pca.game_class != PCA_GAME_PLAY || (wall ? !WALL_IS_MY_ORIG(num) : !FLOOR_IS_MY_ORIG(num))) {
+        return;
+    }
+    idx = (num - (wall ? WALL_MY_ORIG_START : FLOOR_MY_ORIG_START)) & 7;
+    /* the room owner's design, as mRmTp_CopyWallData / mRmTp_CopyFloorData pick it */
+    field_id = mFI_GetFieldId();
+    room = mFI_GET_TYPE(field_id) == mFI_FIELD_PLAYER0_ROOM ? (field_id - mFI_FIELD_PLAYER0_ROOM) & 3 : 0;
+    pl = mHS_get_pl_no_detail(room);
+    if (pl < 0 || pl >= PLAYER_NUM) {
+        pl = 0;
+    }
+    design[0] = '\0';
+    game_name_decode(design, sizeof(design), Save_Get(private_data[pl]).my_org[idx].name,
+                     mNW_ORIGINAL_DESIGN_NAME_LEN, 1);
+    if (design[0]) {
+        snprintf(out, (size_t)size, "%s %s", pl == Common_Get(player_no) ? "your design" : "the design", design);
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* NPCs                                                                      */
 /* ------------------------------------------------------------------------- */
